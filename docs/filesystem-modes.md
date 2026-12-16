@@ -87,6 +87,10 @@ try {
 fs.writeFileSync('/file.txt', 'still works!');
 ```
 
+This only happens for a volume that cannot be read as a whole. A single damaged entry, or an operation that was cut short when a tab was closed, is repaired by the mount and logged with `console.warn`.
+
+The damaged volume stays where it is, in `.vfs.bin`, for `repairVFS()`. In `opfs` mode that file is not visible through the filesystem and cannot be changed or deleted through it.
+
 #### Runtime Mode Switching
 
 Use `setMode()` to switch modes at runtime. This is useful for IDE workflows where you want to recover from corruption:

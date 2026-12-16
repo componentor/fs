@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+**A tab closed or killed between any two writes no longer costs a file, and volumes already damaged that way open again.**
+
+- **Fixed: one ill-timed close could make a whole volume unreadable** (`Corrupt VFS: inode N path out of bounds`). An operation wrote its inode first and the counts and the block bitmap that cover it last. A tab that went away in between left an inode "past the end" of the path table, and the mount refused the volume for it. `open` with `O_CREAT` did not write the counts at all until some later operation, so there the window stayed open for as long as the tab was idle.
+- **Fixed: silent damage from the same order.** A file that had just grown (`appendFile`, a longer `writeFile`, `truncate`, a write past the end, `copyFile` over a file) could have its new blocks counted as free after a kill. The next file written then got them, with no error.
+- **The order is now: what an inode refers to, then the inode, then what it no longer refers to.** There is no flush per operation and no journal. Overwriting a file writes the new contents beside the old ones when there is room, so it is the old file or the new one; when there is none it is written in place, as before, rather than growing the volume. A rename over a file, or of a directory with everything in it, is whole or did not happen; the next mount finishes it if needed. `copyFile` no longer leaves an empty destination.
+- **Growing the inode table or the path table can be interrupted.** Both move all file data towards the end of the volume, over itself. The superblock now records how far that has come, and the next mount carries on from there. Neither table grows past the size a mount accepts; that is `ENOSPC` now.
+- **A mount repairs instead of refusing.** The counts and the bitmap are derived from the inodes. An entry that cannot be read is left out and the rest of the volume opens; its record and its blocks are kept, not erased. Two files that already hold the same blocks both stay, each with its own copy from then on. Whatever was done is logged with `console.warn`.
+- **A volume that really cannot be read is not touched.** In the `opfs` mode that takes over, `.vfs.bin` is no longer visible: `rm -r` of the root, or a write to that name, reached the only copy of the data before. `repairVFS` also survives being interrupted while it puts the repaired volume in place.
+- **Writes per operation** (200 of each, before → after): create 5 → 5, overwrite 2 → 3, overwrite with a longer file 4 → 3, append to more blocks 5 → 4, append within the block 2 → 2, truncate to empty 3 → 1, unlink 3 → 1, rename 3 → 3, rename over a file 5 → 5, copy 7 → 5, `open` of a new file with `O_TRUNC` 4 → 3 and without 2 → 3 (the missing one was the bug), rename of a directory with four files 11 → 13. No operation flushes; growing a table does, twice per step.
+- **Power loss is a different matter.** Writes since the last flush can then reach the disk in any order. Files flushed (`fsync`, `promises.flush()`) and not changed since are safe and the volume opens; a file changed after the last flush may be incomplete or, if it was renamed, left out.
+- **Tests:** `crash-injection` mounts what every cut through the writes of 48 operations leaves, including cuts through the repair itself: 184 of 365 cuts failed before, none of 440 do now. `mount-repair` covers volumes damaged by earlier builds, `opfs-fallback` the volume beside `opfs` mode.
+
 ## 4.3.6
 
 **A follower no longer hangs behind a leader that never answers. It gets `EIO` after a deadline and, if the leader stays silent, takes over.**
