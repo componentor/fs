@@ -13,11 +13,35 @@
  * - Slower directory operations (async OPFS API calls)
  */
 
+import { VFS_MAGIC, VOLUME_FILE, VOLUME_TMP_FILE } from './vfs/layout.js';
+
 const encoder = new TextEncoder();
 
-/** Filesystem type reported by statfs — matches VFS_MAGIC ('VFS!'), kept literal so this
- *  module stays import-free like the rest of it. */
-const VFS_TYPE_MAGIC = 0x56465321;
+/**
+ * The root directory without the volume's own files.
+ *
+ * This engine takes over when a volume cannot be read, in the directory that volume is in. The
+ * damaged file is the only copy of what it holds, and to a program walking the tree it would be one
+ * more file: `rm -r` of the root, or a write to that name, would finish it off before `repairVFS`
+ * gets to it. So here it does not exist, in either direction.
+ */
+function withoutVolumeFiles(dir: FileSystemDirectoryHandle): FileSystemDirectoryHandle {
+  const guard = (name: string) => {
+    if (name === VOLUME_FILE || name === VOLUME_TMP_FILE) throw new DOMException(`${name} is the volume itself`, 'NotFoundError');
+  };
+  return {
+    kind: 'directory',
+    name: dir.name,
+    async getFileHandle(name: string, opts?: FileSystemGetFileOptions) { guard(name); return dir.getFileHandle(name, opts); },
+    async getDirectoryHandle(name: string, opts?: FileSystemGetDirectoryOptions) { guard(name); return dir.getDirectoryHandle(name, opts); },
+    async removeEntry(name: string, opts?: FileSystemRemoveOptions) { guard(name); return dir.removeEntry(name, opts); },
+    async *entries() {
+      for await (const entry of (dir as any).entries()) {
+        if (entry[0] !== VOLUME_FILE && entry[0] !== VOLUME_TMP_FILE) yield entry;
+      }
+    },
+  } as unknown as FileSystemDirectoryHandle;
+}
 
 // Match VFS inode types for stat encoding
 const TYPE_FILE = 1;
@@ -70,7 +94,7 @@ export class OPFSEngine {
     rootDir: FileSystemDirectoryHandle,
     opts?: { uid?: number; gid?: number },
   ): Promise<void> {
-    this.rootDir = rootDir;
+    this.rootDir = withoutVolumeFiles(rootDir);
     this.processUid = opts?.uid ?? 0;
     this.processGid = opts?.gid ?? 0;
   }
@@ -739,7 +763,7 @@ export class OPFSEngine {
 
     const buf = new Uint8Array(24);
     const dv = new DataView(buf.buffer);
-    dv.setUint32(0, VFS_TYPE_MAGIC, true);
+    dv.setUint32(0, VFS_MAGIC, true);
     dv.setUint32(4, BSIZE, true);
     dv.setUint32(8, Math.min(blocks, 0xffffffff), true);
     dv.setUint32(12, Math.min(free, 0xffffffff), true);

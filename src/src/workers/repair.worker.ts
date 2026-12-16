@@ -17,6 +17,7 @@
  */
 
 import { VFSEngine } from '../vfs/engine.js';
+import { finishTableGrowth } from '../vfs/table-growth.js';
 import { crc32 } from '../vfs/crc32.js';
 import {
   VFS_MAGIC, VFS_VERSION, SUPERBLOCK, INODE, INODE_SIZE, INODE_TYPE,
@@ -109,8 +110,8 @@ async function verifyVFS(fileHandle: FileSystemFileHandle): Promise<void> {
  * 2. Copy temp → .vfs.bin (overwrite via truncate + chunked write)
  * 3. Only then delete .vfs.bin.tmp
  *
- * If the copy is interrupted mid-write, the original .vfs.bin.tmp
- * still exists intact for retry.
+ * The superblock is taken away first and written last, so a copy that was cut short is not a volume
+ * and the next repair knows to finish it from the temp file: see {@link resumeSwap}.
  */
 async function swapTmpToVFS(
   rootDir: FileSystemDirectoryHandle,
@@ -126,13 +127,21 @@ async function swapTmpToVFS(
   const dstHandle = await (vfsFileHandle as any).createSyncAccessHandle();
   try {
     const size: number = srcHandle.getSize();
+    dstHandle.write(new Uint8Array(SUPERBLOCK.SIZE), { at: 0 });
+    dstHandle.flush();
     dstHandle.truncate(size);
     const CHUNK = 1024 * 1024; // 1MB
     const buf = new Uint8Array(CHUNK);
-    for (let off = 0; off < size; off += CHUNK) {
+    for (let off = SUPERBLOCK.SIZE; off < size;) {
       const n: number = srcHandle.read(buf, { at: off });
+      if (n <= 0) throw new Error(`read of the repaired volume stopped at ${off} of ${size} bytes`);
       dstHandle.write(n < CHUNK ? buf.subarray(0, n) : buf, { at: off });
+      off += n;
     }
+    dstHandle.flush();
+    const superblock = new Uint8Array(SUPERBLOCK.SIZE);
+    srcHandle.read(superblock, { at: 0 });
+    dstHandle.write(superblock, { at: 0 });
     dstHandle.flush();
   } finally {
     dstHandle.close();
@@ -143,16 +152,49 @@ async function swapTmpToVFS(
   try { await rootDir.removeEntry('.vfs.bin.tmp'); } catch {}
 }
 
+/**
+ * Finish a swap that was cut short: `.vfs.bin` has no superblock, and the verified volume that was
+ * being copied over it is still there. Deleting that one as an orphan would lose both.
+ */
+async function resumeSwap(rootDir: FileSystemDirectoryHandle): Promise<void> {
+  let tmp: FileSystemFileHandle;
+  let current: FileSystemFileHandle;
+  try {
+    tmp = await rootDir.getFileHandle('.vfs.bin.tmp');
+    current = await rootDir.getFileHandle('.vfs.bin');
+  } catch {
+    return;
+  }
+  const handle = await (current as any).createSyncAccessHandle();
+  const superblock = new Uint8Array(SUPERBLOCK.SIZE);
+  try {
+    if (handle.getSize() < SUPERBLOCK.SIZE) return;
+    handle.read(superblock, { at: 0 });
+  } finally {
+    handle.close();
+  }
+  if (superblock.some(b => b !== 0)) return;
+  try {
+    await swapTmpToVFS(rootDir, tmp);
+  } catch {
+    // Not a finished volume: the repair goes on with what .vfs.bin holds.
+  }
+}
+
 // ========== Repair handler ==========
 
 async function handleRepair(root: string) {
   const rootDir = await navigateToRoot(root);
 
+  await resumeSwap(rootDir);
   // Clean up any orphaned temp file from a previous failed repair
   await cleanupTmpFile(rootDir);
 
   // Read old .vfs.bin
   const vfsFileHandle = await rootDir.getFileHandle('.vfs.bin');
+  // A table that was growing when the tab went away: the layout below only holds once that is done.
+  const growing = await (vfsFileHandle as any).createSyncAccessHandle();
+  try { finishTableGrowth(growing); } finally { growing.close(); }
   const file = await vfsFileHandle.getFile();
   const raw = new Uint8Array(await file.arrayBuffer());
   const fileSize = raw.byteLength;

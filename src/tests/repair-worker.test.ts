@@ -18,6 +18,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { VFSEngine } from '../src/vfs/engine.js';
 import { MockSyncHandle } from './helpers/mock-handle.js';
+import { handleFrom, killPoints, mount, smallVolume } from './helpers/crash.js';
 import { installMockOPFS, snapshot, type MockDirectoryHandle } from './helpers/mock-opfs.js';
 import { decodeStats } from '../src/stats.js';
 import { SUPERBLOCK, INODE, INODE_SIZE, INODE_TYPE } from '../src/vfs/layout.js';
@@ -388,6 +389,37 @@ describe('repair rebuilds hard links as links, not as copies', () => {
     expect(readOf(e, '/a')).toBe('x');
     expect(st(e, '/a').nlink).toBe(1);
     expect(e.readdir('/d').status).toBe(0);
+  });
+
+  it('finishes a swap that was cut short instead of deleting the repaired copy', async () => {
+    // .vfs.bin has lost its superblock and part of its contents to the copy; the verified volume
+    // it is being replaced with is whole.
+    const good = await plantVolume(e => { e.write('/a.txt', enc('kept')); });
+    (await opfs.root.getFileHandle('.vfs.bin.tmp', { create: true })).setBytes(good);
+    const torn = good.slice();
+    torn.fill(0, 0, SUPERBLOCK.SIZE);
+    torn.fill(0xee, SUPERBLOCK.SIZE, 8 * 1024 * 1024);
+    await replantVolume(torn);
+
+    await repair();
+    const engine = await mountRepaired();
+    expect(dec(engine.read('/a.txt').data!)).toBe('kept');
+  });
+
+  it('repairs a volume whose tables were being moved when it was cut short', async () => {
+    const handle = handleFrom(smallVolume({ pathBytes: 256 }));
+    const engine = mount(handle);
+    const data = new Uint8Array(30000).fill(9);
+    engine.write('/data', data);
+    const before = handle.snapshot();
+    handle.startRecording();
+    engine.write('/' + 'n'.repeat(200), enc('x'));
+    const points = [...killPoints(before, handle.ops)];
+    for (const point of points.filter((_, i) => i % 4 === 1)) {
+      await replantVolume(point.image);
+      await repair();
+      expect((await mountRepaired()).read('/data').data, point.label).toEqual(data);
+    }
   });
 
   it('leaves no temp file behind', async () => {
