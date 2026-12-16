@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.3.7
 
 **A tab closed or killed between any two writes no longer costs a file, and volumes already damaged that way open again.**
 
@@ -11,6 +11,7 @@
 - **A mount repairs instead of refusing.** The counts and the bitmap are derived from the inodes. An entry that cannot be read is left out and the rest of the volume opens; its record and its blocks are kept, not erased. Two files that already hold the same blocks both stay, each with its own copy from then on. Whatever was done is logged with `console.warn`.
 - **Fixed: a write through the descriptor of an unlinked file landed in another file.** Its blocks were free as soon as the name was gone, while the descriptor went on pointing at them. They now stay taken until the last descriptor is closed, as on any unix; on disk they are free at once, so a tab that goes away first leaves nothing behind.
 - **A volume that really cannot be read is not touched.** In the `opfs` mode that takes over, `.vfs.bin` is no longer visible: `rm -r` of the root, or a write to that name, reached the only copy of the data before. `repairVFS` also survives being interrupted while it puts the repaired volume in place.
+- **Fixed: without `crossOriginIsolated`, a burst of calls from a second tab could fail with `EIO` behind a healthy leader** (since 4.3.6). Every call's deadline ran from the moment it was sent, so the calls at the back of the queue were timed out for the work in front of them, after one second if they were the tab's first. The deadline now measures the leader's silence: it starts again whenever the leader answers a call further ahead. A small request goes ahead of the first one on a new connection, so that a first call that is slow in itself is not mistaken for a leader that is gone. One call that takes a leader more than 10s by itself still gets `EIO`, and a silent leader is found and taken over as before.
 - **Writes per operation** (200 of each, before → after): create 5 → 5, overwrite 2 → 3, overwrite with a longer file 4 → 3, append to more blocks 5 → 4, append within the block 2 → 2, truncate to empty 3 → 1, unlink 3 → 1, rename 3 → 3, rename over a file 5 → 5, copy 7 → 5, `open` of a new file with `O_TRUNC` 4 → 3 and without 2 → 3 (the missing one was the bug), rename of a directory with four files 11 → 13. No operation flushes; growing a table does, twice per step.
 - **Power loss is a different matter.** Writes since the last flush can then reach the disk in any order. Files flushed (`fsync`, `promises.flush()`) and not changed since are safe and the volume opens; a file changed after the last flush may be incomplete or, if it was renamed, left out.
 - **Tests:** `crash-injection` mounts what every cut through the writes of 48 operations leaves, including cuts through the repair itself: 184 of 365 cuts failed before, none of 440 do now. `mount-repair` covers volumes damaged by earlier builds, `opfs-fallback` the volume beside `opfs` mode.
