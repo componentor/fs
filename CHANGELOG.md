@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.3.8
+
+**Four calls that could destroy files, where node refuses them.**
+
+- **Fixed: `rm('', { recursive: true, force: true })` emptied the volume.** An empty path was made absolute, which is the root, so a variable that happened to be empty was enough. Calls that remove or replace something (`rm`, `rmdir`, `unlink`, `rename`, `copyFile`, `link`, `writeFile`, `appendFile`, `truncate`) now treat it as `ENOENT`, and `force` makes `rm` do nothing, as in node. Calls that destroy nothing, such as `readdir('')` and `mkdir('', { recursive: true })`, still take it for the root, because programs rely on it; node refuses those too.
+- **Fixed: renaming a directory onto one that is not empty deleted what was in it.** It is `ENOTEMPTY` now, in every mode, and nothing is touched. This was deliberate, for Vite's dependency cache, but no version of Vite checked (2.9 to 8.4) needs it: each moves or deletes the old directory first. **If your code relied on it, remove the target with `rm` before the rename.** In `opfs` mode a directory could also replace a file, or be moved into itself and lost; those are `ENOTDIR` and `EINVAL`.
+- **Fixed: a file with a null byte in its name was gone after a reload.** It was stored, and the next mount could not read the name. It is `ERR_INVALID_ARG_VALUE` now, for every call. `existsSync` returns `false` for such a path, and for one that is not a path at all, instead of throwing.
+- **Fixed: `NaN` as a write position emptied the file, and as a `truncate` length could cost it at the next mount.** A position that is not a whole, non-negative number now means the descriptor's current position, as in node. `writev` with a position of `-1` wrote its second buffer over the start of the file. A `truncate` length that is not a whole number is `ERR_OUT_OF_RANGE`, and one that is not a number `ERR_INVALID_ARG_TYPE`.
+- **Tests:** `data-loss-guards` checks each of these against `node:fs`.
+
 ## 4.3.7
 
 **A tab closed or killed between any two writes no longer costs a file, and volumes already damaged that way open again. Creating a file is faster, and a burst of calls from a second tab no longer fails.**
