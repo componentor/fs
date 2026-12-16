@@ -34,5 +34,8 @@ export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts'],
     globals: true,
+    // The slowest tests take a few seconds on an idle machine and several times that on a busy one.
+    // At the default 5s, load alone failed them, and with them the release.
+    testTimeout: 60_000,
   },
 });
