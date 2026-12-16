@@ -186,8 +186,8 @@ export class BigIntStats {
  * shape, and so that `glob` and `readdir` cannot disagree about what a `Dirent` is — `glob` used
  * to omit `path` entirely.
  */
-export class Dirent {
-  name: string;
+export class Dirent<Name extends string | Uint8Array = string> {
+  name: Name;
   parentPath: string;
   /**
    * A native private field, not a symbol-keyed property: it stays out of `Object.keys`,
@@ -197,7 +197,7 @@ export class Dirent {
    */
   #type: number;
 
-  constructor(name: string, type: number, parentPath: string) {
+  constructor(name: Name, type: number, parentPath: string) {
     this.name = name;
     this.parentPath = parentPath;
     this.#type = type;
@@ -214,8 +214,13 @@ export class Dirent {
    * the predicates on the prototype they read the entry type through `this`, so a bare function
    * reference lands on an object that has no type and reports false for everything.
    */
-  withParentPath(parentPath: string): Dirent {
+  withParentPath(parentPath: string): Dirent<Name> {
     return new Dirent(this.name, this.#type, parentPath);
+  }
+
+  /** Return a copy of this entry with a re-encoded or buffer `name` (e.g. `encoding: 'buffer'`). */
+  withName<N extends string | Uint8Array>(name: N): Dirent<N> {
+    return new Dirent(name, this.#type, this.parentPath);
   }
 
   isFile(): boolean { return this.#type === INODE_TYPE.FILE; }

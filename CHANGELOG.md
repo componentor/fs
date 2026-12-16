@@ -1,5 +1,32 @@
 # Changelog
 
+## 4.4.0
+
+**Deeper `node:fs` parity across `FileHandle`, `Dir`, `cp`, `readdir`, streams, and error codes.**
+
+- **`FileHandle` & `Dir`:**
+  - `FileHandle.read()` now supports omitted arguments (`fh.read()`, `fh.read({})`, `fh.read(buf, {})`) using a default 16 KB buffer and remaining length from `offset`.
+  - `FileHandle.stat({ bigint: true })` now returns `BigIntStats`.
+  - `FileHandle.close()` is now idempotent and sets `fd = -1` so subsequent calls report `EBADF`.
+  - `FileHandle.readableWebStream()` locks the handle so a second call throws `ERR_INVALID_STATE`.
+  - `Dir` now implements `Symbol.dispose` and `Symbol.asyncDispose`, and `opendir`/`opendirSync` validate `options.bufferSize` (`ERR_OUT_OF_RANGE`).
+  - `truncateSync`, `ftruncateSync`, and `FileHandle.truncate` now reject `null` length with `ERR_INVALID_ARG_TYPE`.
+- **`cp` / `cpSync` / `promises.cp`:**
+  - Creates missing parent directories when copying a file or symlink to a nested destination.
+  - Rejects `dereference: true` + `verbatimSymlinks: true` with `ERR_INCOMPATIBLE_OPTION_PAIR`.
+  - Reports `ERR_FS_CP_DIR_TO_NON_DIR`, `ERR_FS_CP_NON_DIR_TO_DIR`, and `ERR_FS_CP_EEXIST` (when `force: false` and `errorOnExist: true`) matching Node.
+  - Validates `options.filter` (`ERR_INVALID_ARG_TYPE`) and rejects async filters in `cpSync` (`ERR_INVALID_RETURN_VALUE`); async `cp` now awaits async filters.
+- **Paths, URLs, symlinks, and `readdir`:**
+  - `file:` URLs now throw `ERR_INVALID_URL_SCHEME` for non-`file:` schemes and `ERR_INVALID_FILE_URL_PATH` for encoded `/` or `\`.
+  - Empty paths (`""`) in `chmod`, `chown`, `lchown`, `utimes`, and `lutimes` now fail with `ENOENT`.
+  - Trailing slashes on `rename` file targets (`ENOENT`/`EISDIR`/`ENOTDIR`) and `readlink` (`EINVAL`) now match POSIX/Node.
+  - Hard-linking a directory (`link`/`linkSync`) now surfaces `EPERM` over the binary protocol instead of `EINVAL`; `symlink` validates `type` (`ERR_INVALID_ARG_VALUE`).
+  - `readdir` / `readdirSync` with `{ encoding: 'buffer', withFileTypes: true }` now returns `Dirent` entries with `Uint8Array` names.
+- **Streams, `AbortSignal`, and callbacks:**
+  - `createReadStream` validates `start <= end` (`ERR_OUT_OF_RANGE`), and both `NodeReadable` and `NodeWritable` expose `pending`, `closed`, `destroyed`, `readableEnded` / `writableEnded` / `writableFinished`.
+  - Aborted `readFile`, `writeFile`, and `appendFile` calls throw a `DOMException` (`AbortError`) with `code: 'ABORT_ERR'`.
+  - Invalid callback arguments throw `TypeError` with `code: 'ERR_INVALID_ARG_TYPE'`.
+
 ## 4.3.9
 
 **Safari 27: files reach the OPFS mirror again.**

@@ -128,6 +128,7 @@ export class NodeReadable extends SimpleEventEmitter {
   private _paused = true;
   private _destroyed = false;
   private _ended = false;
+  private _closed = false;
   private _reading = false;
   private _readBuffer: Uint8Array | null = null;
   private _encoding: string | null = null;
@@ -147,6 +148,13 @@ export class NodeReadable extends SimpleEventEmitter {
 
   /** Total bytes read so far. */
   bytesRead = 0;
+
+  /** True until the underlying file descriptor has been opened. */
+  pending = true;
+
+  get readableEnded(): boolean { return this._ended; }
+  get destroyed(): boolean { return this._destroyed; }
+  get closed(): boolean { return this._closed; }
 
   /** Optional cleanup callback invoked on destroy (e.g. close file handle). */
   private _destroyFn: (() => Promise<void>) | null = null;
@@ -215,10 +223,11 @@ export class NodeReadable extends SimpleEventEmitter {
     // Run destroy callback (e.g. close file handle) then emit 'close'.
     if (this._destroyFn) {
       this._destroyFn().then(
-        () => this.emit('close'),
-        () => this.emit('close'),
+        () => { this._closed = true; this.emit('close'); },
+        () => { this._closed = true; this.emit('close'); },
       );
     } else {
+      this._closed = true;
       this.emit('close');
     }
     return this;
@@ -341,6 +350,7 @@ export class NodeReadable extends SimpleEventEmitter {
             if (tail !== '') this.emit('data', tail);
           }
           this.emit('end');
+          this._closed = true;
           this.emit('close');
           break;
         }
@@ -379,10 +389,19 @@ export class NodeWritable extends SimpleEventEmitter {
   /** Whether this stream is still writable. */
   writable = true;
 
+  /** True until the underlying file descriptor has been opened. */
+  pending = true;
+
   private _destroyed = false;
   private _finished = false;
+  private _closed = false;
   private _writing = false;
   private _corked = false;
+
+  get writableEnded(): boolean { return this._ending; }
+  get writableFinished(): boolean { return this._finished; }
+  get destroyed(): boolean { return this._destroyed; }
+  get closed(): boolean { return this._closed; }
   /**
    * Set synchronously by `end()`, where `_finished` is only set once the queue has drained.
    *
@@ -538,6 +557,7 @@ export class NodeWritable extends SimpleEventEmitter {
         .then(() => {
           this._finished = true;
           this.emit('finish');
+          this._closed = true;
           this.emit('close');
           if (callback) callback();
         })
@@ -568,6 +588,7 @@ export class NodeWritable extends SimpleEventEmitter {
 
     this._closeFn().catch(() => {}).finally(() => {
       if (err) this.emit('error', err);
+      this._closed = true;
       this.emit('close');
     });
 

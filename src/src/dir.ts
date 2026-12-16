@@ -71,6 +71,14 @@ export class Dir {
     if (this._onClose) void this._onClose().catch(() => { /* handle is already gone */ });
   }
 
+  [Symbol.dispose](): void {
+    if (!this._closed) this.closeSync();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    if (!this._closed) await this.close();
+  }
+
   async *[Symbol.asyncIterator](): AsyncIterableIterator<Dirent> {
     try {
       for (let entry = await this.read(); entry !== null; entry = await this.read()) {

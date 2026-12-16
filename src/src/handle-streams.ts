@@ -13,6 +13,7 @@
 
 import type { FileHandle, ReadStreamOptions, WriteStreamOptions, Encoding } from './types.js';
 import { NodeReadable, NodeWritable } from './node-streams.js';
+import { outOfRange } from './errors.js';
 
 /** How a stream gets its handle, and whether it may close it. */
 export interface HandleSource {
@@ -54,6 +55,9 @@ export function readStreamFromHandle(
 ): NodeReadable {
   const opts = typeof options === 'string' ? { encoding: options as Encoding } : options;
   const start = opts?.start;
+  if (start !== undefined && opts?.end !== undefined && start > opts.end) {
+    throw outOfRange('start', `<= "end" (here: ${opts.end})`, start);
+  }
   const highWaterMark = opts?.highWaterMark ?? 64 * 1024;
 
   // `undefined` means "wherever the handle is"; `null` tells `read` to use and advance the cursor.
@@ -71,7 +75,10 @@ export function readStreamFromHandle(
 
   const readFn = async (): Promise<{ done: boolean; value?: Uint8Array }> => {
     if (finished) return { done: true };
-    if (!handle) handle = await source.acquire();
+    if (!handle) {
+      handle = await source.acquire();
+      stream.pending = false;
+    }
 
     const readLen = Math.min(highWaterMark, remaining);
     if (readLen <= 0) {
@@ -112,8 +119,12 @@ export function writeStreamFromHandle(
   let position = opts?.start ?? (source.followCursor ? undefined : 0);
   let handle: FileHandle | null = null;
 
+  let stream!: NodeWritable;
   const writeFn = async (chunk: Uint8Array): Promise<void> => {
-    if (!handle) handle = await source.acquire();
+    if (!handle) {
+      handle = await source.acquire();
+      stream.pending = false;
+    }
     const { bytesWritten } = await handle.write(chunk, 0, chunk.byteLength, position ?? null);
     if (position !== undefined) position += bytesWritten;
   };
@@ -125,7 +136,8 @@ export function writeStreamFromHandle(
     handle = null;
   };
 
-  return new NodeWritable(source.path, writeFn, closeFn, opts?.encoding ?? 'utf8');
+  stream = new NodeWritable(source.path, writeFn, closeFn, opts?.encoding ?? 'utf8');
+  return stream;
 }
 
 /**

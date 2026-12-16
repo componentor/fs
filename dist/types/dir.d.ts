@@ -35,5 +35,7 @@ export declare class Dir {
     close(): Promise<void>;
     /** The synchronous form. Was missing entirely. */
     closeSync(): void;
+    [Symbol.dispose](): void;
+    [Symbol.asyncDispose](): Promise<void>;
     [Symbol.asyncIterator](): AsyncIterableIterator<Dirent>;
 }

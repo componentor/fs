@@ -52,6 +52,8 @@ export declare const STATUS: {
     readonly ELOOP: 9;
     readonly ENOSPC: 10;
     readonly EIO: 11;
+    readonly ENOTSUP: 12;
+    readonly EPERM: 13;
 };
 export declare const SAB_OFFSETS: {
     readonly CONTROL: 0;

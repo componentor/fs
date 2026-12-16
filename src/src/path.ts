@@ -4,7 +4,7 @@
  */
 
 import type { PathLike } from './types.js';
-import { invalidArgType, invalidArgValue } from './errors.js';
+import { invalidArgType, invalidArgValue, invalidUrlScheme, invalidFileUrlPath } from './errors.js';
 
 /**
  * Normalize a PathLike value (string, Uint8Array, or URL) to a plain string.
@@ -16,7 +16,10 @@ export function toPathString(p: PathLike): string {
   if (p instanceof Uint8Array) return withoutNul(new TextDecoder().decode(p));
   if (typeof URL !== 'undefined' && p instanceof URL) {
     if (p.protocol !== 'file:') {
-      throw new TypeError('The URL must use the file: protocol');
+      throw invalidUrlScheme();
+    }
+    if (/%2f|%5c/i.test(p.pathname)) {
+      throw invalidFileUrlPath();
     }
     return withoutNul(decodeURIComponent(p.pathname));
   }

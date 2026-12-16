@@ -2249,11 +2249,24 @@ export class VFSEngine {
    * completes ({@link completeDirectoryMove}), and the crash tests have to be able to make one.
    */
   rename(oldPath: string, newPath: string, replaceContents = false): { status: number } {
+    if (!oldPath || !newPath) return { status: CODE_TO_STATUS.ENOENT };
+    const dstTrailingSlash = newPath.length > 1 && (newPath.endsWith('/') || newPath.endsWith('/.'));
     oldPath = this.normalizePath(oldPath);
     newPath = this.normalizePath(newPath);
 
     const idx = this.pathIndex.get(oldPath);
     if (idx === undefined) return { status: CODE_TO_STATUS.ENOENT };
+
+    if (dstTrailingSlash && this.readInode(idx).type !== INODE_TYPE.DIRECTORY) {
+      const dstIdx = this.pathIndex.get(newPath);
+      if (dstIdx === undefined && !this.isImplicitDirectory(newPath)) {
+        return { status: CODE_TO_STATUS.ENOENT };
+      }
+      if (dstIdx !== undefined && this.readInode(dstIdx).type !== INODE_TYPE.DIRECTORY) {
+        return { status: CODE_TO_STATUS.ENOTDIR };
+      }
+      return { status: CODE_TO_STATUS.EISDIR };
+    }
 
     // Same path → no-op (matches Node.js semantics)
     if (oldPath === newPath) return { status: 0 };
@@ -2504,6 +2517,7 @@ export class VFSEngine {
    * already distinguishes the two, exactly as `stat` and `lstat` do.
    */
   chmod(path: string, mode: number, follow = true): { status: number } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
     path = this.normalizePath(path);
     const idx = this.resolvePathComponents(path, follow);
     if (idx === undefined) return { status: this.resolveFailureStatus() };
@@ -2520,6 +2534,7 @@ export class VFSEngine {
   // ---- CHOWN ----
   /** `follow: false` is `lchown` — the link's own ownership, not its target's. */
   chown(path: string, uid: number, gid: number, follow = true): { status: number } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
     path = this.normalizePath(path);
     const idx = this.resolvePathComponents(path, follow);
     if (idx === undefined) return { status: this.resolveFailureStatus() };
@@ -2536,6 +2551,7 @@ export class VFSEngine {
   // ---- UTIMES ----
   /** `follow: false` is `lutimes` — timestamps on the symlink itself, not on its target. */
   utimes(path: string, atime: number, mtime: number, follow = true): { status: number } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
     path = this.normalizePath(path);
     const idx = this.resolvePathComponents(path, follow);
     if (idx === undefined) return { status: this.resolveFailureStatus() };
@@ -2568,7 +2584,14 @@ export class VFSEngine {
 
   // ---- READLINK ----
   readlink(path: string): { status: number; data: Uint8Array | null } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT, data: null };
+    const trailingSlash = path.length > 1 && (path.endsWith('/') || path.endsWith('/.'));
     path = this.normalizePath(path);
+    if (trailingSlash) {
+      const resolved = this.resolvePathComponents(path, true);
+      if (resolved === undefined) return { status: this.resolveFailureStatus(), data: null };
+      return { status: CODE_TO_STATUS.EINVAL, data: null };
+    }
     const idx = this.pathIndex.get(path);
     if (idx === undefined) return { status: CODE_TO_STATUS.ENOENT, data: null };
 

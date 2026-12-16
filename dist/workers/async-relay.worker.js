@@ -51,7 +51,9 @@ var STATUS = {
   // (deadline expired, leader handoff, dead port). Distinct from any
   // filesystem semantic error so callers can recognize "the operation may
   // or may not have been applied" and retry at their own level.
-  EIO: 11
+  EIO: 11,
+  ENOTSUP: 12,
+  EPERM: 13
 };
 var SAB_OFFSETS = {
   CONTROL: 0,

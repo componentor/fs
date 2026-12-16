@@ -61,6 +61,8 @@ export const STATUS = {
   // filesystem semantic error so callers can recognize "the operation may
   // or may not have been applied" and retry at their own level.
   EIO: 11,
+  ENOTSUP: 12,
+  EPERM: 13,
 } as const;
 
 // SAB layout offsets

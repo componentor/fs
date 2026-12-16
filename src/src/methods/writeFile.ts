@@ -1,7 +1,7 @@
 import type { WriteOptions, Encoding } from '../types.js';
 import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { OP, encodeRequest } from '../protocol/opcodes.js';
-import { statusToError } from '../errors.js';
+import { statusToError, abortError } from '../errors.js';
 import { parseFlags, openSync, closeSync, writeSyncFd, fdatasyncSync, open, createFileHandle } from './open.js';
 import { validateFdArg } from './fd-arg.js';
 import { encodeString } from '../encoding.js';
@@ -26,7 +26,7 @@ export function writeFileFdSync(
 ): void {
   validateFdArg(fd);
   const opts = typeof options === 'string' ? { encoding: options } : options;
-  if (opts?.signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+  if (opts?.signal?.aborted) throw abortError();
   const encoded = encodeData(data, opts?.encoding);
   // position `null` = the cursor, which is what Node writes at here.
   writeSyncFd(syncRequest, fd, encoded, 0, encoded.byteLength, null);
@@ -43,11 +43,11 @@ export async function writeFileFd(
   validateFdArg(fd);
   const opts = typeof options === 'string' ? { encoding: options } : options;
   const signal = opts?.signal;
-  if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+  if (signal?.aborted) throw abortError();
   const handle = createFileHandle(fd, asyncRequest);
   await handle.writeFile(encodeData(data, opts?.encoding));
   if (opts?.flush === true) await handle.datasync();
-  if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+  if (signal?.aborted) throw abortError();
 }
 
 export function writeFileSync(
@@ -61,7 +61,7 @@ export function writeFileSync(
   const flag = opts?.flag;
   const signal = opts?.signal;
   if (signal?.aborted) {
-    throw new DOMException('The operation was aborted', 'AbortError');
+    throw abortError();
   }
 
   // Fast path: default flag or no flag specified, and no mode to honour. A mode has to ride
@@ -100,14 +100,14 @@ export async function writeFile(
   const flag = opts?.flag;
   const signal = opts?.signal;
   if (signal?.aborted) {
-    throw new DOMException('The operation was aborted', 'AbortError');
+    throw abortError();
   }
 
   // Fast path: default flag or no flag specified, and no mode to honour — see writeFileSync.
   if ((!flag || flag === 'w') && opts?.mode === undefined) {
     const flags = opts?.flush === true ? 1 : 0;
     const { status } = await asyncRequest(OP.WRITE, filePath, flags, encoded);
-    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    if (signal?.aborted) throw abortError();
     if (status !== 0) throw statusToError(status, 'write', filePath);
     return;
   }
@@ -118,7 +118,7 @@ export async function writeFile(
   try {
     await handle.writeFile(encoded);
     if (opts?.flush === true) await handle.datasync();
-    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    if (signal?.aborted) throw abortError();
   } finally {
     await handle.close();
   }

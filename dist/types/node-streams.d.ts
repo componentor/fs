@@ -53,6 +53,7 @@ export declare class NodeReadable extends SimpleEventEmitter {
     private _paused;
     private _destroyed;
     private _ended;
+    private _closed;
     private _reading;
     private _readBuffer;
     private _encoding;
@@ -69,6 +70,11 @@ export declare class NodeReadable extends SimpleEventEmitter {
     path: string;
     /** Total bytes read so far. */
     bytesRead: number;
+    /** True until the underlying file descriptor has been opened. */
+    pending: boolean;
+    get readableEnded(): boolean;
+    get destroyed(): boolean;
+    get closed(): boolean;
     /** Optional cleanup callback invoked on destroy (e.g. close file handle). */
     private _destroyFn;
     constructor(_readFn: () => Promise<{
@@ -118,10 +124,17 @@ export declare class NodeWritable extends SimpleEventEmitter {
     readonly path: string;
     /** Whether this stream is still writable. */
     writable: boolean;
+    /** True until the underlying file descriptor has been opened. */
+    pending: boolean;
     private _destroyed;
     private _finished;
+    private _closed;
     private _writing;
     private _corked;
+    get writableEnded(): boolean;
+    get writableFinished(): boolean;
+    get destroyed(): boolean;
+    get closed(): boolean;
     /**
      * Set synchronously by `end()`, where `_finished` is only set once the queue has drained.
      *

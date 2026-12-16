@@ -47,7 +47,7 @@ export interface CpOptions {
    * Called with the absolute source and destination of every entry; return `false` to skip it.
    * Skipping a directory skips its whole subtree, as in node. Was accepted and ignored.
    */
-  filter?: (src: string, dest: string) => boolean;
+  filter?: (src: string, dest: string) => boolean | Promise<boolean>;
   /**
    * Dereference symlinks (default: false).
    *
@@ -65,6 +65,8 @@ export interface CpOptions {
   preserveTimestamps?: boolean;
   /** Copy directories recursively (required for directories) */
   recursive?: boolean;
+  /** Skip path resolution for symlinks (incompatible with `dereference: true`). */
+  verbatimSymlinks?: boolean;
 }
 
 export interface ReaddirOptions {
@@ -292,7 +294,12 @@ export interface WatchEventType {
 
 export interface FileHandle {
   fd: number;
-  read(buffer: Uint8Array, offset?: number, length?: number, position?: number | null): Promise<{ bytesRead: number; buffer: Uint8Array }>;
+  read(
+    bufferOrOptions?: Uint8Array | { buffer?: Uint8Array; offset?: number; length?: number; position?: number | null },
+    offsetOrOptions?: number | { offset?: number; length?: number; position?: number | null },
+    length?: number,
+    position?: number | null
+  ): Promise<{ bytesRead: number; buffer: Uint8Array }>;
   write(buffer: Uint8Array, offset?: number, length?: number, position?: number | null): Promise<{ bytesWritten: number; buffer: Uint8Array }>;
   write(string: string, position?: number, encoding?: string): Promise<{ bytesWritten: number; buffer: Uint8Array }>;
   readv(buffers: Uint8Array[], position?: number | null): Promise<{ bytesRead: number; buffers: Uint8Array[] }>;
@@ -300,7 +307,7 @@ export interface FileHandle {
   readFile(options?: ReadOptions | Encoding | null): Promise<Uint8Array | string>;
   writeFile(data: Uint8Array | string, options?: WriteOptions | Encoding): Promise<void>;
   truncate(len?: number): Promise<void>;
-  stat(): Promise<Stats>;
+  stat(options?: StatOptions): Promise<Stats | BigIntStats>;
   appendFile(data: string | Uint8Array, options?: WriteOptions | Encoding): Promise<void>;
   chmod(mode: number): Promise<void>;
   chown(uid: number, gid: number): Promise<void>;

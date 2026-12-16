@@ -51,6 +51,7 @@ export const STATUS_TO_CODE: Record<number, string> = {
   10: 'ENOSPC',
   11: 'EIO',
   12: 'ENOTSUP',
+  13: 'EPERM',
 };
 
 /** Error code → binary protocol status mapping */
@@ -68,6 +69,7 @@ export const CODE_TO_STATUS: Record<string, number> = {
   ENOSPC: 10,
   EIO: 11,
   ENOTSUP: 12,
+  EPERM: 13,
 };
 
 export function createError(code: string, syscall: string, path: string): FSError {
@@ -85,6 +87,7 @@ export function createError(code: string, syscall: string, path: string): FSErro
     ENOSPC: 'no space left on device',
     EIO: 'i/o error',
     ENOTSUP: 'operation not supported',
+    EPERM: 'operation not permitted',
   };
   const msg = messages[code] ?? 'unknown error';
   return new FSError(code, errno, `${code}: ${msg}, ${syscall} '${path}'`, syscall, path);
@@ -219,4 +222,56 @@ export function outOfRange(name: string, range: string, value: unknown): RangeEr
   );
   (err as RangeError & { code: string }).code = 'ERR_OUT_OF_RANGE';
   return err;
+}
+
+/** `ERR_INVALID_URL_SCHEME` — URL passed to a filesystem call is not `file:`. */
+export function invalidUrlScheme(): TypeError {
+  const err = new TypeError('The URL must be of scheme file');
+  (err as TypeError & { code: string }).code = 'ERR_INVALID_URL_SCHEME';
+  return err;
+}
+
+/** `ERR_INVALID_FILE_URL_PATH` — `file:` URL contains an encoded `/` or `\`. */
+export function invalidFileUrlPath(): TypeError {
+  const err = new TypeError('File URL path must not include encoded / characters');
+  (err as TypeError & { code: string }).code = 'ERR_INVALID_FILE_URL_PATH';
+  return err;
+}
+
+/** `ERR_INCOMPATIBLE_OPTION_PAIR` — two mutually exclusive options were both enabled. */
+export function incompatibleOptionPair(opt1: string, opt2: string): TypeError {
+  const err = new TypeError(`Option "${opt1}" cannot be used in combination with option "${opt2}"`);
+  (err as TypeError & { code: string }).code = 'ERR_INCOMPATIBLE_OPTION_PAIR';
+  return err;
+}
+
+/** `ERR_INVALID_RETURN_VALUE` — a callback/filter returned the wrong type (e.g. Promise in sync API). */
+export function invalidReturnValue(expected: string, name: string, actual: unknown): TypeError {
+  const err = new TypeError(`Expected ${expected} to be returned from the "${name}" function but got ${receivedArg(actual)}`);
+  (err as TypeError & { code: string }).code = 'ERR_INVALID_RETURN_VALUE';
+  return err;
+}
+
+/** `ERR_INVALID_STATE` — handle is locked or in an invalid state for the requested operation. */
+export function invalidState(message: string): Error {
+  const err = new Error(`Invalid state: ${message}`) as Error & { code: string };
+  err.code = 'ERR_INVALID_STATE';
+  return err;
+}
+
+/** `ERR_FS_CP_DIR_TO_NON_DIR` — `cp` cannot overwrite a non-directory with a directory. */
+export function cpDirToNonDir(src: string, dest: string): Error {
+  return fsError('ERR_FS_CP_DIR_TO_NON_DIR', `Cannot overwrite non-directory ${dest} with directory ${src}`, dest, 'cp');
+}
+
+/** `ERR_FS_CP_NON_DIR_TO_DIR` — `cp` cannot overwrite a directory with a non-directory. */
+export function cpNonDirToDir(src: string, dest: string): Error {
+  return fsError('ERR_FS_CP_NON_DIR_TO_DIR', `Cannot overwrite directory ${dest} with non-directory ${src}`, dest, 'cp');
+}
+
+/** Node-style `AbortError`: `DOMException` carrying `code = 'ABORT_ERR'`. */
+export function abortError(): DOMException & { code: string } {
+  const err = new DOMException('The operation was aborted', 'AbortError');
+  Object.defineProperty(err, 'code', { value: 'ABORT_ERR', configurable: true, writable: true });
+  return err as DOMException & { code: string };
 }

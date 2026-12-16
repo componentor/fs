@@ -77,3 +77,21 @@ export declare function cpTargetExists(path: string): Error;
 export declare function streamWriteAfterEnd(): Error;
 /** `ERR_OUT_OF_RANGE` — a number outside the accepted domain (negative, fractional, > u32). */
 export declare function outOfRange(name: string, range: string, value: unknown): RangeError;
+/** `ERR_INVALID_URL_SCHEME` — URL passed to a filesystem call is not `file:`. */
+export declare function invalidUrlScheme(): TypeError;
+/** `ERR_INVALID_FILE_URL_PATH` — `file:` URL contains an encoded `/` or `\`. */
+export declare function invalidFileUrlPath(): TypeError;
+/** `ERR_INCOMPATIBLE_OPTION_PAIR` — two mutually exclusive options were both enabled. */
+export declare function incompatibleOptionPair(opt1: string, opt2: string): TypeError;
+/** `ERR_INVALID_RETURN_VALUE` — a callback/filter returned the wrong type (e.g. Promise in sync API). */
+export declare function invalidReturnValue(expected: string, name: string, actual: unknown): TypeError;
+/** `ERR_INVALID_STATE` — handle is locked or in an invalid state for the requested operation. */
+export declare function invalidState(message: string): Error;
+/** `ERR_FS_CP_DIR_TO_NON_DIR` — `cp` cannot overwrite a non-directory with a directory. */
+export declare function cpDirToNonDir(src: string, dest: string): Error;
+/** `ERR_FS_CP_NON_DIR_TO_DIR` — `cp` cannot overwrite a directory with a non-directory. */
+export declare function cpNonDirToDir(src: string, dest: string): Error;
+/** Node-style `AbortError`: `DOMException` carrying `code = 'ABORT_ERR'`. */
+export declare function abortError(): DOMException & {
+    code: string;
+};

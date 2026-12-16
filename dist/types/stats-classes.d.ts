@@ -121,11 +121,11 @@ export declare class BigIntStats {
  * shape, and so that `glob` and `readdir` cannot disagree about what a `Dirent` is — `glob` used
  * to omit `path` entirely.
  */
-export declare class Dirent {
+export declare class Dirent<Name extends string | Uint8Array = string> {
     #private;
-    name: string;
+    name: Name;
     parentPath: string;
-    constructor(name: string, type: number, parentPath: string);
+    constructor(name: Name, type: number, parentPath: string);
     /** @deprecated Alias of `parentPath`. Node removed this in v24; kept here for compatibility. */
     get path(): string;
     /**
@@ -136,7 +136,9 @@ export declare class Dirent {
      * the predicates on the prototype they read the entry type through `this`, so a bare function
      * reference lands on an object that has no type and reports false for everything.
      */
-    withParentPath(parentPath: string): Dirent;
+    withParentPath(parentPath: string): Dirent<Name>;
+    /** Return a copy of this entry with a re-encoded or buffer `name` (e.g. `encoding: 'buffer'`). */
+    withName<N extends string | Uint8Array>(name: N): Dirent<N>;
     isFile(): boolean;
     isDirectory(): boolean;
     isSymbolicLink(): boolean;

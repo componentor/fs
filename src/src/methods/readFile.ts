@@ -1,7 +1,7 @@
 import type { ReadOptions, Encoding } from '../types.js';
 import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { OP, encodeRequest } from '../protocol/opcodes.js';
-import { statusToError } from '../errors.js';
+import { statusToError, abortError } from '../errors.js';
 import { parseFlags, openSync, closeSync, readSync, open, createFileHandle } from './open.js';
 import { encodeFreadPayload } from '../protocol/payloads.js';
 import { validateFdArg } from './fd-arg.js';
@@ -24,7 +24,7 @@ export function readFileFdSync(
   validateFdArg(fd);
   const encoding = typeof options === 'string' ? options : options?.encoding;
   const signal = typeof options === 'string' ? undefined : options?.signal;
-  if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+  if (signal?.aborted) throw abortError();
 
   const buf = encodeRequest(OP.FREAD, '', 0, encodeFreadPayload(fd, TO_EOF, null));
   const { status, data } = syncRequest(buf);
@@ -41,11 +41,11 @@ export async function readFileFd(
 ): Promise<string | Uint8Array> {
   validateFdArg(fd);
   const signal = typeof options === 'string' ? undefined : options?.signal;
-  if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+  if (signal?.aborted) throw abortError();
   // Through the handle rather than a second copy of the wire shaping — the encoder/decoder
   // pairs are the one place this codebase has repeatedly grown divergent duplicates.
   const result = await createFileHandle(fd, asyncRequest).readFile(options);
-  if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+  if (signal?.aborted) throw abortError();
   return result;
 }
 
@@ -58,7 +58,7 @@ export function readFileSync(
   const flag = typeof options === 'string' ? undefined : options?.flag;
   const signal = typeof options === 'string' ? undefined : options?.signal;
   if (signal?.aborted) {
-    throw new DOMException('The operation was aborted', 'AbortError');
+    throw abortError();
   }
 
   // Fast path: default flag or no flag specified
@@ -115,13 +115,13 @@ export async function readFile(
   const flag = typeof options === 'string' ? undefined : options?.flag;
   const signal = typeof options === 'string' ? undefined : options?.signal;
   if (signal?.aborted) {
-    throw new DOMException('The operation was aborted', 'AbortError');
+    throw abortError();
   }
 
   // Fast path: default flag or no flag specified
   if (!flag || flag === 'r') {
     const { status, data } = await asyncRequest(OP.READ, filePath);
-    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    if (signal?.aborted) throw abortError();
     if (status !== 0) throw statusToError(status, 'read', filePath);
     const result = data ?? new Uint8Array(0);
     if (encoding) return decodeBuffer(result, encoding);
@@ -132,7 +132,7 @@ export async function readFile(
   const handle = await open(asyncRequest, filePath, flag);
   try {
     const result = await handle.readFile(encoding ? encoding : undefined);
-    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    if (signal?.aborted) throw abortError();
     return result;
   } finally {
     await handle.close();

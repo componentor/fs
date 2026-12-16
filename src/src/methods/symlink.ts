@@ -1,10 +1,18 @@
 import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { OP, encodeRequest } from '../protocol/opcodes.js';
-import { statusToError } from '../errors.js';
+import { statusToError, invalidArgValue } from '../errors.js';
 import { assertEncoding, decodeBuffer } from '../encoding.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+const VALID_SYMLINK_TYPES = new Set(['dir', 'file', 'junction']);
+
+function assertSymlinkType(type?: string | null): void {
+  if (type !== undefined && type !== null && !VALID_SYMLINK_TYPES.has(type)) {
+    throw invalidArgValue('type', type, "must be one of: 'dir', 'file', 'junction', null, undefined");
+  }
+}
 
 export function symlinkSync(
   syncRequest: SyncRequestFn,
@@ -12,6 +20,7 @@ export function symlinkSync(
   linkPath: string,
   type?: string | null
 ): void {
+  assertSymlinkType(type);
   const targetBytes = encoder.encode(target);
   const buf = encodeRequest(OP.SYMLINK, linkPath, 0, targetBytes);
   const { status } = syncRequest(buf);
@@ -47,6 +56,7 @@ export async function symlink(
   linkPath: string,
   type?: string | null
 ): Promise<void> {
+  assertSymlinkType(type);
   const targetBytes = encoder.encode(target);
   const { status } = await asyncRequest(OP.SYMLINK, linkPath, 0, targetBytes);
   if (status !== 0) throw statusToError(status, 'symlink', linkPath);

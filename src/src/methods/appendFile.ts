@@ -1,7 +1,7 @@
 import type { WriteOptions, Encoding } from '../types.js';
 import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { OP, encodeRequest } from '../protocol/opcodes.js';
-import { statusToError } from '../errors.js';
+import { statusToError, abortError } from '../errors.js';
 import { openSync, closeSync, writeSyncFd, fdatasyncSync, open } from './open.js';
 import { writeFileFdSync, writeFileFd } from './writeFile.js';
 import { encodeString } from '../encoding.js';
@@ -54,7 +54,7 @@ export function appendFileSync(
   const { opts, flag, fastPath } = resolveOptions(options);
   const encoded = encodeData(data, opts?.encoding);
   if (opts?.signal?.aborted) {
-    throw new DOMException('The operation was aborted', 'AbortError');
+    throw abortError();
   }
 
   if (fastPath) {
@@ -85,12 +85,12 @@ export async function appendFile(
   const encoded = encodeData(data, opts?.encoding);
   const signal = opts?.signal;
   if (signal?.aborted) {
-    throw new DOMException('The operation was aborted', 'AbortError');
+    throw abortError();
   }
 
   if (fastPath) {
     const { status } = await asyncRequest(OP.APPEND, filePath, 0, encoded);
-    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    if (signal?.aborted) throw abortError();
     if (status !== 0) throw statusToError(status, 'appendFile', filePath);
     return;
   }
@@ -99,7 +99,7 @@ export async function appendFile(
   try {
     await handle.writeFile(encoded);
     if (opts?.flush === true) await handle.datasync();
-    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    if (signal?.aborted) throw abortError();
   } finally {
     await handle.close();
   }

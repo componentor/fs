@@ -135,7 +135,14 @@ export function readdirSync(
   const opts = typeof options === 'string' ? { encoding: options } : options;
   const nameEncoding = resolveNameEncoding(opts?.encoding);
   const recode = (names: (string | Dirent)[]): string[] | Uint8Array[] | Dirent[] => {
-    if (opts?.withFileTypes || nameEncoding === null) return names as string[] | Dirent[];
+    if (nameEncoding === null) return names as string[] | Dirent[];
+    if (opts?.withFileTypes) {
+      return (names as DirentClass[]).map(d =>
+        nameEncoding === 'buffer'
+          ? d.withName(textEncoder.encode(d.name)) as unknown as Dirent
+          : d.withName(decodeBuffer(encodeString(d.name, 'utf8'), nameEncoding))
+      );
+    }
     if (nameEncoding === 'buffer') return namesToBuffers(names as string[]);
     return recodeNames(names as string[], nameEncoding);
   };
@@ -154,7 +161,14 @@ export async function readdir(
   const opts = typeof options === 'string' ? { encoding: options } : options;
   const nameEncoding = resolveNameEncoding(opts?.encoding);
   const recode = (names: (string | Dirent)[]): string[] | Uint8Array[] | Dirent[] => {
-    if (opts?.withFileTypes || nameEncoding === null) return names as string[] | Dirent[];
+    if (nameEncoding === null) return names as string[] | Dirent[];
+    if (opts?.withFileTypes) {
+      return (names as DirentClass[]).map(d =>
+        nameEncoding === 'buffer'
+          ? d.withName(textEncoder.encode(d.name)) as unknown as Dirent
+          : d.withName(decodeBuffer(encodeString(d.name, 'utf8'), nameEncoding))
+      );
+    }
     if (nameEncoding === 'buffer') return namesToBuffers(names as string[]);
     return recodeNames(names as string[], nameEncoding);
   };

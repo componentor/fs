@@ -52,7 +52,7 @@ import {
   open as _open, createFileHandle as _createFileHandle,
 } from './methods/open.js';
 import { toWriteData, toWriteDataAsync } from './methods/data-arg.js';
-import { opendir as _opendir } from './methods/opendir.js';
+import { opendir as _opendir, validateOpendirOptions } from './methods/opendir.js';
 import { Dir as VFSDir } from './dir.js';
 import { readStreamFromHandle, writeStreamFromHandle } from './handle-streams.js';
 import { workerFromSource, terminateWorker } from './workers/worker-blob.js';
@@ -65,7 +65,11 @@ import { globSync as _globSync, glob as _glob } from './methods/glob.js';
 import { join as pathJoin, dirname as pathDirname, toPathString, toRealpathString } from './path.js';
 import { createUtf8StreamClass, type Utf8StreamConstructor } from './utf8-stream.js';
 import { toUnixTimestamp, writePosition } from './protocol/payloads.js';
-import { createError, cpEisdirNotRecursive, cpTargetExists, cpSameSource, cpIntoSubdirectory, statusToError as _statusToError } from './errors.js';
+import {
+  createError, cpEisdirNotRecursive, cpTargetExists, cpSameSource, cpIntoSubdirectory,
+  cpDirToNonDir, cpNonDirToDir, incompatibleOptionPair, invalidArgType, invalidReturnValue,
+  statusToError as _statusToError,
+} from './errors.js';
 import { decodeStats as _decodeStats, decodeStatsBigInt as _decodeStatsBigInt } from './stats.js';
 import { constants } from './constants.js';
 
@@ -204,6 +208,16 @@ function assertCopyable(srcPath: string, destPath: string): void {
   // Compare with a trailing separator so '/xy' is not treated as inside '/x'.
   const srcPrefix = srcPath.endsWith('/') ? srcPath : srcPath + '/';
   if (destPath.startsWith(srcPrefix)) throw cpIntoSubdirectory(srcPath, destPath);
+}
+
+function validateCpOptions(options?: CpOptions): void {
+  if (!options) return;
+  if (options.dereference && options.verbatimSymlinks) {
+    throw incompatibleOptionPair('dereference', 'verbatimSymlinks');
+  }
+  if (options.filter !== undefined && typeof options.filter !== 'function') {
+    throw invalidArgType('options.filter', 'function', options.filter);
+  }
 }
 
 /**
@@ -1586,6 +1600,7 @@ export class VFSFileSystem {
 
   opendirSync(filePath: PathLike, options?: OpendirOptions): Dir {
     const dirPath = toPathString(filePath);
+    validateOpendirOptions(options);
     const entries = this.readdirSync(dirPath, {
       withFileTypes: true,
       recursive: options?.recursive,
@@ -1629,6 +1644,7 @@ export class VFSFileSystem {
   }
 
   cpSync(src: PathLike, dest: PathLike, options?: CpOptions): void {
+    validateCpOptions(options);
     this._assertCopyable(toPathString(src), toPathString(dest));
     this._cpSyncInner(src, dest, options);
   }
@@ -1637,23 +1653,32 @@ export class VFSFileSystem {
   private _cpSyncInner(src: PathLike, dest: PathLike, options?: CpOptions): void {
     const srcPath = toPathString(src);
     const destPath = toPathString(dest);
-    // `filter` was declared nowhere and consulted nowhere, so every entry was copied.
-    if (options?.filter && !options.filter(srcPath, destPath)) return;
+    if (options?.filter) {
+      const keep = options.filter(srcPath, destPath);
+      if (keep && typeof (keep as unknown as { then?: unknown }).then === 'function') {
+        throw invalidReturnValue('boolean', 'filter', keep);
+      }
+      if (!keep) return;
+    }
     const force = options?.force !== false;          // default true
     const errorOnExist = options?.errorOnExist ?? false;
     const dereference = options?.dereference ?? false;
     const preserveTimestamps = options?.preserveTimestamps ?? false;
 
-    // Always `lstat` for the branch decision: `dereference` must not decide whether a symlink is
-    // *recognised* as one, or `statSync` follows it and the link is copied as a plain file.
-    // Node keeps links as links under `cp -r` whether or not `dereference` is set — see
-    // {@link CpOptions.dereference} for why chasing node's `dereference` further is not useful.
     void dereference;
     const srcStat = this.lstatSync(srcPath);
+    let destStat: Stats | BigIntStats | null = null;
+    try { destStat = this.lstatSync(destPath); } catch {}
 
     if (srcStat.isDirectory()) {
+      if (destStat && !destStat.isDirectory()) {
+        throw cpDirToNonDir(srcPath, destPath);
+      }
       if (!options?.recursive) {
         throw cpEisdirNotRecursive(srcPath);
+      }
+      if (destStat && !force && errorOnExist) {
+        throw cpTargetExists(destPath);
       }
       try {
         this.mkdirSync(destPath, { recursive: true });
@@ -1667,23 +1692,35 @@ export class VFSFileSystem {
         this._cpSyncInner(srcChild, destChild, options);
       }
     } else if (srcStat.isSymbolicLink()) {
-      const target = this.readlinkSync(srcPath) as string;
-      let destExists = false;
-      try { this.lstatSync(destPath); destExists = true; } catch {}
-      if (destExists) {
-        if (errorOnExist) throw cpTargetExists(destPath);
+      if (destStat && destStat.isDirectory()) {
+        throw cpNonDirToDir(srcPath, destPath);
+      }
+      if (destStat) {
+        if (!force && errorOnExist) throw cpTargetExists(destPath);
         if (!force) return;
         this.unlinkSync(destPath);
+      } else {
+        const parent = pathDirname(destPath);
+        if (parent && parent !== '/' && parent !== '.') {
+          try { this.mkdirSync(parent, { recursive: true }); } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
+        }
       }
+      const target = this.readlinkSync(srcPath) as string;
       this.symlinkSync(target, destPath);
     } else {
-      let destExists = false;
-      try { this.lstatSync(destPath); destExists = true; } catch {}
-      if (destExists) {
-        if (errorOnExist) throw cpTargetExists(destPath);
-        if (!force) return;
+      if (destStat && destStat.isDirectory()) {
+        throw cpNonDirToDir(srcPath, destPath);
       }
-      this.copyFileSync(srcPath, destPath, errorOnExist ? constants.COPYFILE_EXCL : 0);
+      if (destStat) {
+        if (!force && errorOnExist) throw cpTargetExists(destPath);
+        if (!force) return;
+      } else {
+        const parent = pathDirname(destPath);
+        if (parent && parent !== '/' && parent !== '.') {
+          try { this.mkdirSync(parent, { recursive: true }); } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
+        }
+      }
+      this.copyFileSync(srcPath, destPath, !force && errorOnExist ? constants.COPYFILE_EXCL : 0);
     }
 
     if (preserveTimestamps) {
@@ -1693,19 +1730,27 @@ export class VFSFileSystem {
   }
 
   private async _cpAsync(src: string, dest: string, options?: CpOptions): Promise<void> {
-    if (options?.filter && !options.filter(src, dest)) return;
+    validateCpOptions(options);
+    if (options?.filter && !(await options.filter(src, dest))) return;
     const force = options?.force !== false;
     const errorOnExist = options?.errorOnExist ?? false;
     const dereference = options?.dereference ?? false;
     const preserveTimestamps = options?.preserveTimestamps ?? false;
 
-    // See the sync path: the branch decision is always on the link itself.
     void dereference;
     const srcStat = await this.promises.lstat(src);
+    let destStat: Stats | BigIntStats | null = null;
+    try { destStat = await this.promises.lstat(dest); } catch {}
 
     if (srcStat.isDirectory()) {
+      if (destStat && !destStat.isDirectory()) {
+        throw cpDirToNonDir(src, dest);
+      }
       if (!options?.recursive) {
         throw cpEisdirNotRecursive(src);
+      }
+      if (destStat && !force && errorOnExist) {
+        throw cpTargetExists(dest);
       }
       try {
         await this.promises.mkdir(dest, { recursive: true });
@@ -1719,23 +1764,35 @@ export class VFSFileSystem {
         await this._cpAsync(srcChild, destChild, options);
       }
     } else if (srcStat.isSymbolicLink()) {
-      const target = await this.promises.readlink(src) as string;
-      let destExists = false;
-      try { await this.promises.lstat(dest); destExists = true; } catch {}
-      if (destExists) {
-        if (errorOnExist) throw cpTargetExists(dest);
+      if (destStat && destStat.isDirectory()) {
+        throw cpNonDirToDir(src, dest);
+      }
+      if (destStat) {
+        if (!force && errorOnExist) throw cpTargetExists(dest);
         if (!force) return;
         await this.promises.unlink(dest);
+      } else {
+        const parent = pathDirname(dest);
+        if (parent && parent !== '/' && parent !== '.') {
+          try { await this.promises.mkdir(parent, { recursive: true }); } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
+        }
       }
+      const target = await this.promises.readlink(src) as string;
       await this.promises.symlink(target, dest);
     } else {
-      let destExists = false;
-      try { await this.promises.lstat(dest); destExists = true; } catch {}
-      if (destExists) {
-        if (errorOnExist) throw cpTargetExists(dest);
-        if (!force) return;
+      if (destStat && destStat.isDirectory()) {
+        throw cpNonDirToDir(src, dest);
       }
-      await this.promises.copyFile(src, dest, errorOnExist ? constants.COPYFILE_EXCL : 0);
+      if (destStat) {
+        if (!force && errorOnExist) throw cpTargetExists(dest);
+        if (!force) return;
+      } else {
+        const parent = pathDirname(dest);
+        if (parent && parent !== '/' && parent !== '.') {
+          try { await this.promises.mkdir(parent, { recursive: true }); } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
+        }
+      }
+      await this.promises.copyFile(src, dest, !force && errorOnExist ? constants.COPYFILE_EXCL : 0);
     }
 
     if (preserveTimestamps) {
@@ -2517,7 +2574,7 @@ export class VFSFileSystem {
     // (returns undefined, errors are silently lost). Callers like webcontainer's polyfill
     // layer strip callbacks before calling native methods, then handle results separately.
     if (cb !== undefined && cb !== null && typeof cb !== 'function') {
-      throw new TypeError('The "cb" argument must be of type function. Received ' + typeof cb);
+      throw invalidArgType('cb', 'function', cb);
     }
   }
 
@@ -2792,16 +2849,20 @@ export class VFSFileSystem {
   cp(src: string, dest: string, optionsOrCallback?: any, callback?: any): void | Promise<void> {
     const cb = typeof optionsOrCallback === 'function' ? optionsOrCallback : callback;
     const opts = typeof optionsOrCallback === 'function' ? undefined : optionsOrCallback;
+    this._validateCb(cb);
+    const srcPath = toPathString(src);
+    const destPath = toPathString(dest);
+    validateCpOptions(opts);
+    this._assertCopyable(srcPath, destPath);
     if (cb) {
-      this._validateCb(cb);
-      this._cpAsync(src, dest, opts).then(
+      this._cpAsync(srcPath, destPath, opts).then(
         () => setTimeout(() => cb(null), 0),
         (err) => setTimeout(() => cb(err), 0),
       );
       return;
     }
     // No callback — return promise for backward compat
-    return this._cpAsync(src, dest, opts);
+    return this._cpAsync(srcPath, destPath, opts);
   }
 
   fdatasync(fd: number, callback?: (err: Error | null) => void): void {
@@ -3081,6 +3142,7 @@ class VFSPromises {
   }
 
   async cp(src: PathLike, dest: PathLike, options?: CpOptions): Promise<void> {
+    validateCpOptions(options);
     // Same self/subtree guard as the sync form — an unguarded recursive copy into its own
     // subtree never terminates. See VFSFileSystem._assertCopyable.
     assertCopyable(toPathString(src), toPathString(dest));
@@ -3091,19 +3153,26 @@ class VFSPromises {
   private async _cpInner(src: PathLike, dest: PathLike, options?: CpOptions): Promise<void> {
     const srcPath = toPathString(src);
     const destPath = toPathString(dest);
-    if (options?.filter && !options.filter(srcPath, destPath)) return;
+    if (options?.filter && !(await options.filter(srcPath, destPath))) return;
     const force = options?.force !== false;
     const errorOnExist = options?.errorOnExist ?? false;
     const dereference = options?.dereference ?? false;
     const preserveTimestamps = options?.preserveTimestamps ?? false;
 
-    // See VFSFileSystem's sync path: the branch decision is always on the link itself.
     void dereference;
     const srcStat = await this.lstat(srcPath);
+    let destStat: Stats | BigIntStats | null = null;
+    try { destStat = await this.lstat(destPath); } catch {}
 
     if (srcStat.isDirectory()) {
+      if (destStat && !destStat.isDirectory()) {
+        throw cpDirToNonDir(srcPath, destPath);
+      }
       if (!options?.recursive) {
         throw cpEisdirNotRecursive(srcPath);
+      }
+      if (destStat && !force && errorOnExist) {
+        throw cpTargetExists(destPath);
       }
       try {
         await this.mkdir(destPath, { recursive: true });
@@ -3117,23 +3186,35 @@ class VFSPromises {
         await this._cpInner(srcChild, destChild, options);
       }
     } else if (srcStat.isSymbolicLink()) {
-      const target = await this.readlink(srcPath) as string;
-      let destExists = false;
-      try { await this.lstat(destPath); destExists = true; } catch {}
-      if (destExists) {
-        if (errorOnExist) throw cpTargetExists(destPath);
+      if (destStat && destStat.isDirectory()) {
+        throw cpNonDirToDir(srcPath, destPath);
+      }
+      if (destStat) {
+        if (!force && errorOnExist) throw cpTargetExists(destPath);
         if (!force) return;
         await this.unlink(destPath);
+      } else {
+        const parent = pathDirname(destPath);
+        if (parent && parent !== '/' && parent !== '.') {
+          try { await this.mkdir(parent, { recursive: true }); } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
+        }
       }
+      const target = await this.readlink(srcPath) as string;
       await this.symlink(target, destPath);
     } else {
-      let destExists = false;
-      try { await this.lstat(destPath); destExists = true; } catch {}
-      if (destExists) {
-        if (errorOnExist) throw cpTargetExists(destPath);
-        if (!force) return;
+      if (destStat && destStat.isDirectory()) {
+        throw cpNonDirToDir(srcPath, destPath);
       }
-      await this.copyFile(srcPath, destPath, errorOnExist ? constants.COPYFILE_EXCL : 0);
+      if (destStat) {
+        if (!force && errorOnExist) throw cpTargetExists(destPath);
+        if (!force) return;
+      } else {
+        const parent = pathDirname(destPath);
+        if (parent && parent !== '/' && parent !== '.') {
+          try { await this.mkdir(parent, { recursive: true }); } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
+        }
+      }
+      await this.copyFile(srcPath, destPath, !force && errorOnExist ? constants.COPYFILE_EXCL : 0);
     }
 
     if (preserveTimestamps) {

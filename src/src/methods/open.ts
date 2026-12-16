@@ -4,7 +4,7 @@ import type {
 } from '../types.js';
 import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { OP, encodeRequest, encodeRequestU32 } from '../protocol/opcodes.js';
-import { statusToError, invalidArgValue } from '../errors.js';
+import { statusToError, invalidArgValue, invalidState } from '../errors.js';
 import { toLength } from './truncate.js';
 import { toWriteData, toWriteDataAsync } from './data-arg.js';
 import { parseFileMode, encodeMode } from './mode.js';
@@ -229,12 +229,14 @@ export async function open(
 
 export function createFileHandle(fd: number, asyncRequest: AsyncRequestFn): FileHandle {
   const events = new SimpleEventEmitter();
+  let closed = false;
+  let webStreamLocked = false;
 
   const handle: FileHandle = {
     fd,
 
     async read(
-      bufferOrOptions: Uint8Array | { buffer: Uint8Array; offset?: number; length?: number; position?: number | null },
+      bufferOrOptions?: Uint8Array | { buffer?: Uint8Array; offset?: number; length?: number; position?: number | null },
       offsetOrOptions?: number | { offset?: number; length?: number; position?: number | null },
       length?: number,
       position?: number | null
@@ -242,26 +244,32 @@ export function createFileHandle(fd: number, asyncRequest: AsyncRequestFn): File
       let buffer: Uint8Array;
       let off: number, len: number, pos: number | null;
 
-      if (bufferOrOptions instanceof Uint8Array) {
+      if (bufferOrOptions === undefined) {
+        buffer = new Uint8Array(16384);
+        off = 0;
+        len = buffer.byteLength;
+        pos = null;
+      } else if (bufferOrOptions instanceof Uint8Array) {
         buffer = bufferOrOptions;
         if (offsetOrOptions != null && typeof offsetOrOptions === 'object') {
           off = offsetOrOptions.offset ?? 0;
-          len = offsetOrOptions.length ?? buffer.byteLength;
+          len = offsetOrOptions.length ?? Math.max(0, buffer.byteLength - off);
           pos = offsetOrOptions.position ?? null;
         } else {
           off = offsetOrOptions ?? 0;
-          len = length ?? buffer.byteLength;
+          len = length ?? Math.max(0, buffer.byteLength - off);
           pos = position ?? null;
         }
       } else {
-        buffer = bufferOrOptions.buffer;
+        buffer = bufferOrOptions.buffer ?? new Uint8Array(16384);
         off = bufferOrOptions.offset ?? 0;
-        len = bufferOrOptions.length ?? buffer.byteLength;
+        len = bufferOrOptions.length ?? Math.max(0, buffer.byteLength - off);
         pos = bufferOrOptions.position ?? null;
       }
 
-      const { status, data } = await asyncRequest(OP.FREAD, '', 0, null, undefined, { fd, length: len, position: pos ?? -1 });
-      if (status !== 0) throw statusToError(status, 'read', String(fd));
+      const curFd = handle.fd;
+      const { status, data } = await asyncRequest(OP.FREAD, '', 0, null, undefined, { fd: curFd, length: len, position: pos ?? -1 });
+      if (status !== 0) throw statusToError(status, 'read', String(curFd));
       const bytesRead = data ? data.byteLength : 0;
       if (data) buffer.set(data.subarray(0, Math.min(bytesRead, len)), off);
       return { bytesRead, buffer };
@@ -348,10 +356,11 @@ export function createFileHandle(fd: number, asyncRequest: AsyncRequestFn): File
       if (status !== 0) throw statusToError(status, 'ftruncate', String(fd));
     },
 
-    async stat() {
-      const { status, data } = await asyncRequest(OP.FSTAT, '', 0, null, undefined, { fd });
-      if (status !== 0) throw statusToError(status, 'fstat', String(fd));
-      return decodeStats(data!);
+    async stat(options?: StatOptions) {
+      const curFd = handle.fd;
+      const { status, data } = await asyncRequest(OP.FSTAT, '', 0, null, undefined, { fd: curFd });
+      if (status !== 0) throw statusToError(status, 'fstat', String(curFd));
+      return options?.bigint ? decodeStatsBigInt(data!) : decodeStats(data!);
     },
 
     /**
@@ -410,8 +419,12 @@ export function createFileHandle(fd: number, asyncRequest: AsyncRequestFn): File
     },
 
     async close() {
-      const { status } = await asyncRequest(OP.CLOSE, '', 0, null, undefined, { fd });
-      if (status !== 0) throw statusToError(status, 'close', String(fd));
+      if (closed) return;
+      closed = true;
+      const prevFd = handle.fd;
+      handle.fd = -1;
+      const { status } = await asyncRequest(OP.CLOSE, '', 0, null, undefined, { fd: prevFd });
+      if (status !== 0) throw statusToError(status, 'close', String(prevFd));
       // node's FileHandle is an EventEmitter and emits 'close' here.
       events.emit('close');
     },
@@ -440,6 +453,8 @@ export function createFileHandle(fd: number, asyncRequest: AsyncRequestFn): File
     },
 
     readableWebStream(_options?: { type?: 'bytes' }) {
+      if (webStreamLocked) throw invalidState('The FileHandle is locked');
+      webStreamLocked = true;
       return webStreamFromHandle(handleSource(undefined));
     },
 

@@ -5,7 +5,7 @@ import { encodeTruncatePayload } from '../protocol/payloads.js';
 
 /** The length argument of every truncate, checked as node checks it. A fraction or `NaN` would be stored as the file's size. */
 export function toLength(len: unknown): number {
-  if (len === undefined || len === null) return 0;
+  if (len === undefined) return 0;
   if (typeof len !== 'number') throw invalidArgType('len', 'number', len);
   if (!Number.isInteger(len)) throw outOfRange('len', 'an integer', len);
   if (!Number.isSafeInteger(len)) throw outOfRange('len', `>= ${Number.MIN_SAFE_INTEGER} && <= ${Number.MAX_SAFE_INTEGER}`, len);
