@@ -21,7 +21,13 @@
  *
  * The bitmap, the block counts and PATH_USED can all be derived from the inodes, and a mount does
  * derive them (reconcile.ts). Blocks given up are therefore not worth a write of their own; they
- * reach the disk with the next allocation, flush() or close.
+ * reach the disk with a later allocation, flush() or close.
+ *
+ * Nor does step 2 write each time. Storage writes are most of what creating a file costs, so when it
+ * does write it covers more than was asked for: the next RESERVED_BITMAP_BYTES of the bitmap as used
+ * and RESERVED_PATH_BYTES of the path table as taken. Until that is used up the disk already covers
+ * what is allocated. After a kill it claims too much, never too little, which the next mount puts
+ * right and a build that trusts these fields can live with. flush() and close write what is exact.
  */
 
 import {
@@ -118,6 +124,10 @@ interface FdEntry {
 /** Bytes of bitmap that may wait for one write: what is pending further apart is written first. */
 const BITMAP_WRITE_SPAN = 4096;
 
+/** How far ahead of what is allocated the disk is made to cover: see "Write order" above. */
+const RESERVED_BITMAP_BYTES = 64; // 512 blocks
+const RESERVED_PATH_BYTES = 4096;
+
 /** How many repairs a mount names one by one in its message. */
 const REPAIRS_NAMED = 20;
 
@@ -199,9 +209,17 @@ export class VFSEngine {
   private bitmap: Uint8Array | null = null;
   private bitmapDirtyLo = Infinity;   // lowest dirty byte index
   private bitmapDirtyHi = -1;         // highest dirty byte index (inclusive)
-  /** The layout or PATH_USED changed. A changed free count alone does not need writing at once. */
+  /** The layout changed. A changed free count alone does not need writing at once. */
   private superblockDirty = false;
   private freeBlocksOnDisk = 0;
+  /** PATH_USED as the disk has it: at least what any inode on disk refers to. */
+  private pathUsedOnDisk = 0;
+  /** Bitmap bytes [lo, hi) that are all ones on disk, whatever memory says. Always within the dirty range. */
+  private reservedLo = 0;
+  private reservedHi = 0;
+  /** Bitmap bytes holding blocks allocated since commitAllocations last ran (inclusive). */
+  private allocatedLo = Infinity;
+  private allocatedHi = -1;
 
   // Free inode hint — skip O(n) scan
   private freeInodeHint = 0;
@@ -350,6 +368,9 @@ export class VFSEngine {
   /** Format a fresh VFS */
   private format(): void {
     this.formatted = true;
+    this.bitmapDirtyLo = this.allocatedLo = Infinity;
+    this.bitmapDirtyHi = this.allocatedHi = -1;
+    this.reservedLo = this.reservedHi = 0;
     // Reserve the bitmap region for `this.maxBlocks` (honors opts.limits.maxBlocks)
     // so the bitmap never overflows into the data region as the FS grows.
     const layout = calculateLayout(DEFAULT_INODE_COUNT, DEFAULT_BLOCK_SIZE, INITIAL_DATA_BLOCKS, this.maxBlocks);
@@ -537,31 +558,35 @@ export class VFSEngine {
     this.pathTableOffset = pathTableOffset;
     this.dataOffset = dataOffset;
     this.bitmapOffset = bitmapOffset;
-    this.pathTableUsed = pathUsed;
+    this.pathTableUsed = this.pathUsedOnDisk = pathUsed;
     this.pathTableSize = pathTableSize;
 
     this.load(fileSize);
   }
 
-  private writeSuperblock(): void {
+  /** `ahead`: cover what is reserved as well, rather than exactly what is in use. */
+  private writeSuperblock(ahead = false): void {
+    const freeBlocks = ahead ? this.freeBlocks - this.freeInReserve() : this.freeBlocks;
+    const pathUsed = ahead ? Math.min(this.pathTableUsed + RESERVED_PATH_BYTES, this.pathTableSize) : this.pathTableUsed;
     const v = this.superblockView;
     v.setUint32(SUPERBLOCK.MAGIC, VFS_MAGIC, true);
     v.setUint32(SUPERBLOCK.VERSION, VFS_VERSION, true);
     v.setUint32(SUPERBLOCK.INODE_COUNT, this.inodeCount, true);
     v.setUint32(SUPERBLOCK.BLOCK_SIZE, this.blockSize, true);
     v.setUint32(SUPERBLOCK.TOTAL_BLOCKS, this.totalBlocks, true);
-    v.setUint32(SUPERBLOCK.FREE_BLOCKS, this.freeBlocks, true);
+    v.setUint32(SUPERBLOCK.FREE_BLOCKS, freeBlocks, true);
     v.setFloat64(SUPERBLOCK.INODE_OFFSET, this.inodeTableOffset, true);
     v.setFloat64(SUPERBLOCK.PATH_OFFSET, this.pathTableOffset, true);
     v.setFloat64(SUPERBLOCK.DATA_OFFSET, this.dataOffset, true);
     v.setFloat64(SUPERBLOCK.BITMAP_OFFSET, this.bitmapOffset, true);
-    v.setUint32(SUPERBLOCK.PATH_USED, this.pathTableUsed, true);
+    v.setUint32(SUPERBLOCK.PATH_USED, pathUsed, true);
     // Checksum everything before the CRC field; written in the same 64-byte
     // write so a torn superblock write is detectable at mount.
     v.setUint32(SUPERBLOCK.CRC32, crc32(this.superblockBuf, 0, SUPERBLOCK.CRC32), true);
     this.handle.write(this.superblockBuf, { at: 0 });
     this.superblockDirty = false;
-    this.freeBlocksOnDisk = this.freeBlocks;
+    this.freeBlocksOnDisk = freeBlocks;
+    this.pathUsedOnDisk = pathUsed;
   }
 
   private markBitmapDirty(lo: number, hi: number): void {
@@ -571,22 +596,57 @@ export class VFSEngine {
     if (hi > this.bitmapDirtyHi) this.bitmapDirtyHi = hi;
   }
 
-  /** Write the part of the bitmap that changed since it was last written. */
+  /** Blocks the disk has as used only because they are reserved. */
+  private freeInReserve(): number {
+    let free = 0;
+    for (let i = this.reservedLo; i < this.reservedHi; i++) {
+      for (let clear = ~this.bitmap![i] & 0xff; clear; clear &= clear - 1) free++;
+    }
+    return free;
+  }
+
+  /** Write the part of the bitmap that changed since it was last written, as it is. */
   private writeBitmap(): void {
     if (this.bitmapDirtyHi < 0) return;
     const lo = this.bitmapDirtyLo;
     this.handle.write(this.bitmap!.subarray(lo, this.bitmapDirtyHi + 1), { at: this.bitmapOffset + lo });
     this.bitmapDirtyLo = Infinity;
     this.bitmapDirtyHi = -1;
+    this.reservedLo = this.reservedHi = 0;
+  }
+
+  /** Write what changed in the bitmap, and everything from the last allocation some way on as used. */
+  private writeBitmapAhead(): void {
+    if (this.allocatedHi >= 0) {
+      // Whole bytes of existing blocks only.
+      const end = Math.min(this.allocatedHi + RESERVED_BITMAP_BYTES, this.totalBlocks >>> 3);
+      this.reservedLo = this.allocatedHi;
+      this.reservedHi = Math.max(end, this.reservedLo);
+    }
+    if (this.bitmapDirtyHi < 0) return;
+    const { reservedLo, reservedHi } = this;
+    const lo = this.bitmapDirtyLo;
+    const bytes = this.bitmap!.slice(lo, Math.max(this.bitmapDirtyHi + 1, reservedHi));
+    if (reservedHi > reservedLo) bytes.fill(0xff, reservedLo - lo, reservedHi - lo);
+    this.handle.write(bytes, { at: this.bitmapOffset + lo });
+    // The reserve differs from memory, so it stays to be written.
+    this.bitmapDirtyLo = reservedHi > reservedLo ? reservedLo : Infinity;
+    this.bitmapDirtyHi = reservedHi > reservedLo ? reservedHi - 1 : -1;
   }
 
   /**
-   * Make the bitmap and the superblock cover what was allocated. Comes before the inode record that
-   * refers to it: see "Write order" above.
+   * Make the bitmap and the superblock on disk cover what was allocated, which they may do already.
+   * Comes before the inode record that refers to it: see "Write order" above.
    */
   private commitAllocations(): void {
-    this.writeBitmap();
-    if (this.superblockDirty) this.writeSuperblock();
+    const blocksCovered = this.allocatedHi < 0 || (this.allocatedLo >= this.reservedLo && this.allocatedHi < this.reservedHi);
+    if (!blocksCovered || this.superblockDirty || this.pathTableUsed > this.pathUsedOnDisk) {
+      // Both, always: the free count on disk must not exceed what the bitmap on disk has free.
+      this.writeBitmapAhead();
+      this.writeSuperblock(true);
+    }
+    this.allocatedLo = Infinity;
+    this.allocatedHi = -1;
   }
 
   /** End of an operation. Blocks given up may stay pending: a mount finds them by itself. */
@@ -605,7 +665,7 @@ export class VFSEngine {
   private writeBack(): void {
     if (!this.bitmap) return; // never mounted
     this.writeBitmap();
-    if (this.superblockDirty || this.freeBlocks !== this.freeBlocksOnDisk) this.writeSuperblock();
+    if (this.superblockDirty || this.freeBlocks !== this.freeBlocksOnDisk || this.pathTableUsed !== this.pathUsedOnDisk) this.writeSuperblock();
     if (this.dirTimesDirty.size) this.persistDirTimes();
   }
 
@@ -635,20 +695,14 @@ export class VFSEngine {
     const newTotal = Math.max(lastUsed + 1 + PREGROW_HEADROOM_BLOCKS, INITIAL_DATA_BLOCKS);
     if (newTotal >= this.totalBlocks) return; // nothing to trim
 
-    const newBitmapSize = Math.ceil(newTotal / 8);
-    this.bitmap = this.bitmap!.slice(0, newBitmapSize);
-    this.bitmapDirtyHi = Math.min(this.bitmapDirtyHi, newBitmapSize - 1);
-    if (this.bitmapDirtyLo > this.bitmapDirtyHi) {
-      this.bitmapDirtyLo = Infinity;
-      this.bitmapDirtyHi = -1;
-    }
+    this.writeBitmap(); // all of it: what lies past the new end is out of reach afterwards
+    this.bitmap = this.bitmap!.slice(0, Math.ceil(newTotal / 8));
 
     this.freeBlocks -= this.totalBlocks - newTotal; // these free blocks no longer exist
     this.totalBlocks = newTotal;
 
     // Count first, cut after: a file longer than its layout is fine, a shorter one is missing blocks.
-    this.superblockDirty = true;
-    this.commitAllocations();
+    this.writeSuperblock();
     this.handle.truncate(this.dataOffset + newTotal * this.blockSize);
   }
 
@@ -728,11 +782,15 @@ export class VFSEngine {
     this.orphans.clear();
     this.allocCursor = 0;
     this.freeInodeHint = 0;
+    this.bitmapDirtyLo = this.allocatedLo = Infinity;
+    this.bitmapDirtyHi = this.allocatedHi = -1;
+    this.reservedLo = this.reservedHi = 0;
 
     const table = this.readTable(this.inodeTableOffset, this.inodeCount * INODE_SIZE, 'inode table');
     const view = new DataView(table.buffer);
     const counted = this.pathTableUsed;
-    this.pathTableUsed = Math.max(counted, pathTableExtent(view, this.inodeCount, this.pathTableSize));
+    // Not what the superblock counts: that can be too little (builds before 4.3.7) or a reserve.
+    this.pathTableUsed = pathTableExtent(view, this.inodeCount, this.pathTableSize);
     const paths = this.readTable(this.pathTableOffset, this.pathTableUsed, 'path table');
     const found = reconcile(table, paths, {
       blockSize: this.blockSize,
@@ -780,7 +838,7 @@ export class VFSEngine {
       if (this.bitmap[i] & ~onDisk[i]) unmarked++;
     }
     if (unmarked) repairs.push('blocks that files hold were marked free');
-    this.superblockDirty ||= this.pathTableUsed !== counted || found.totalBlocks !== this.totalBlocks;
+    this.superblockDirty ||= found.totalBlocks !== this.totalBlocks;
     this.totalBlocks = found.totalBlocks;
     this.freeBlocks = found.totalBlocks - found.usedBlocks;
     this.writeBack();
@@ -959,7 +1017,6 @@ export class VFSEngine {
     this.handle.write(bytes, { at: this.pathTableOffset + offset });
     this.pathTableUsed += bytes.byteLength;
 
-    this.superblockDirty = true; // PATH_USED: written by commitAllocations, before the inode
 
     return { offset, length: bytes.byteLength };
   }
@@ -1049,7 +1106,11 @@ export class VFSEngine {
   private reserveBlocks(start: number, count: number): void {
     if (count === 0) return;
     this.freeBlocks -= setBits(this.bitmap!, start, count);
-    this.markBitmapDirty(start >>> 3, (start + count - 1) >>> 3);
+    const lo = start >>> 3;
+    const hi = (start + count - 1) >>> 3;
+    this.markBitmapDirty(lo, hi);
+    if (lo < this.allocatedLo) this.allocatedLo = lo;
+    if (hi > this.allocatedHi) this.allocatedHi = hi;
   }
 
   /**

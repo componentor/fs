@@ -38,15 +38,22 @@ test('a follower\'s first burst of calls all succeed behind a busy, healthy lead
     return page;
   };
   const a = await start();
-  await a.evaluate(() => (self as any).__fs.promises.writeFile('/big', new Uint8Array(8 << 20).fill(7)));
+  // Enough calls for this machine to be busy for about three seconds.
+  const calls = await a.evaluate(async () => {
+    const { promises } = (self as any).__fs;
+    await promises.writeFile('/big', new Uint8Array(8 << 20).fill(7));
+    const started = performance.now();
+    for (let i = 0; i < 40; i++) await promises.copyFile('/big', `/copy-${i % 4}`);
+    return Math.min(20_000, Math.max(200, Math.ceil(3000 / ((performance.now() - started) / 40))));
+  });
   const b = await start();
-  const result = await b.evaluate(async () => {
+  const result = await b.evaluate(async (calls) => {
     const fs = (self as any).__fs;
     const started = Date.now();
-    const settled = await Promise.allSettled(Array.from({ length: 400 }, (_, i) => fs.promises.copyFile('/big', `/copy-${i % 4}`)));
+    const settled = await Promise.allSettled(Array.from({ length: calls }, (_, i) => fs.promises.copyFile('/big', `/copy-${i % 4}`)));
     const failed = settled.filter(s => s.status === 'rejected') as PromiseRejectedResult[];
     return { follower: fs.isFollower, ms: Date.now() - started, failed: failed.length, first: failed[0]?.reason?.code ?? null };
-  });
+  }, calls);
   expect(result.follower).toBe(true);
   expect(result).toMatchObject({ failed: 0, first: null });
   expect(result.ms).toBeGreaterThan(1000); // or it would not have reached the deadline

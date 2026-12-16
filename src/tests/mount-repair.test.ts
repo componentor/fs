@@ -257,3 +257,49 @@ describe('room', () => {
 });
 
 const sortedTree = (e: VFSEngine) => [...treeOf(e)].sort();
+
+describe('the bitmap and the superblock are written ahead', () => {
+  const SIZES = { inodes: 1024, pathBytes: 16384, blocks: 1500 };
+
+  it('a kill at any moment leaves them claiming too much, never too little, and is put right in silence', () => {
+    const disk = handleFrom(smallVolume(SIZES));
+    const engine = mount(disk);
+    for (let i = 0; i < 700; i++) {   // past the end of both reserves
+      engine.write(`/some-longer-name-${i}`, filled(1 + (i % 3) * 4096, i % 251));
+      if (i % 5 === 4) engine.unlink(`/some-longer-name-${i - 2}`);
+      if (i % 23) continue;
+
+      const image = disk.snapshot();
+      const v = new DataView(image.buffer);
+      const bitmapAt = v.getFloat64(SUPERBLOCK.BITMAP_OFFSET, true);
+      const total = v.getUint32(SUPERBLOCK.TOTAL_BLOCKS, true);
+      const used = (b: number) => (image[bitmapAt + (b >>> 3)] >>> (b & 7)) & 1;
+      // What a build that trusts these fields needs of them.
+      for (let at = SUPERBLOCK.SIZE; at < SUPERBLOCK.SIZE + SIZES.inodes * INODE_SIZE; at += INODE_SIZE) {
+        if (image[at] === INODE_TYPE.FREE) continue;
+        expect(v.getUint32(at + INODE.PATH_OFFSET, true) + v.getUint16(at + INODE.PATH_LENGTH, true)).toBeLessThanOrEqual(v.getUint32(SUPERBLOCK.PATH_USED, true));
+        const first = v.getUint32(at + INODE.FIRST_BLOCK, true);
+        for (let b = first; b < first + v.getUint32(at + INODE.BLOCK_COUNT, true); b++) expect(used(b)).toBe(1);
+      }
+      let free = 0;
+      for (let b = 0; b < total; b++) free += 1 - used(b);
+      expect(v.getUint32(SUPERBLOCK.FREE_BLOCKS, true)).toBeLessThanOrEqual(free);
+
+      const next = handleFrom(image);
+      const mounted = mount(next);
+      expect(treeOf(mounted)).toEqual(treeOf(engine));
+      expect(allocationFault(mounted, next)).toBeNull();
+      expect(said()).toBe('');
+    }
+  });
+
+  it('flush writes what is exact: nothing is left for a mount to do', () => {
+    const disk = handleFrom(smallVolume(SIZES));
+    const engine = mount(disk);
+    for (let i = 0; i < 20; i++) engine.write(`/f${i}`, filled(5000, i));
+    engine.flush();
+    const next = handleFrom(disk.snapshot());
+    mount(next);
+    expect(next.ops).toEqual([]);
+  });
+});

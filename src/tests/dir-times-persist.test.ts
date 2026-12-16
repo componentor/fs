@@ -88,8 +88,8 @@ describe('directory timestamps on disk', () => {
     }
     const touchedDir = writes.mock.calls.filter((c: any) => (c[1]?.at ?? 0) >= dirAt && (c[1]?.at ?? 0) < dirAt + 64);
     expect(touchedDir).toEqual([]);
-    // path table, data, new inode, bitmap, superblock: the same five writes a create always did
-    expect(writes.mock.calls.length).toBe(50 * 5);
+    // path table, data, new inode. The bitmap and the superblock were written ahead by the first one.
+    expect(writes.mock.calls.length).toBe(50 * 3);
     expect(times(engine, '/d')).toEqual({ mtime: T0 + 60, ctime: T0 + 60 });
   });
 
