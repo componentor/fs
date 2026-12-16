@@ -72,6 +72,9 @@ All deliberate:
   on close — so a burst of creates in one directory costs no extra write per file. If the page
   is killed mid-burst, a remount can show a directory time up to a second older than the last
   change. File timestamps are written with every operation, as before.
+- **An empty path is the root for calls that destroy nothing.** `readdir('')`, `stat('')` and
+  `mkdir('', { recursive: true })` work on `/`, where node reports `ENOENT`. Anything that removes or
+  replaces (`rm`, `rename`, `writeFile`, …) reports `ENOENT`, as node does.
 - **No `ENAMETOOLONG`.** Real filesystems cap a path component at 255 bytes; we accept longer
   names. Enforcing the limit would reject names existing volumes may already contain, so the
   cap is left off.

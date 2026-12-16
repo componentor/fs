@@ -112,14 +112,14 @@ const scenarios: Scenario[] = [
   { name: 'rename over a hard link', setup: e => { e.write('/f', bytes(6000, 10)); e.write('/h', bytes(9000, 11)); e.link('/h', '/g'); }, op: e => e.rename('/f', '/g') },
   { name: 'rename of a hard link over a file', setup: e => { e.write('/h', bytes(6000, 10)); e.link('/h', '/f'); e.write('/g', bytes(9000, 11)); }, op: e => e.rename('/f', '/g') },
   { name: 'rename of a directory', setup: tree('/d'), op: e => e.rename('/d', '/moved') },
-  { name: 'rename of a directory over a directory', setup: e => { tree('/d')(e); tree('/moved', 30)(e); e.write('/moved/only-there', bytes(500, 40)); }, op: e => e.rename('/d', '/moved') },
+  { name: 'rename of a directory over a directory', setup: e => { tree('/d')(e); tree('/moved', 30)(e); e.write('/moved/only-there', bytes(500, 40)); }, op: e => e.rename('/d', '/moved', true) },
   {
     name: 'rename of a directory over one it shares hard links with',
     setup: e => {
       tree('/d')(e); tree('/moved', 30)(e);
       e.link('/moved/one', '/d/linked'); e.link('/d/one', '/moved/linked'); e.link('/moved/sub/two', '/outside');
     },
-    op: e => e.rename('/d', '/moved'),
+    op: e => e.rename('/d', '/moved', true),
   },
 
   { name: 'unlink', setup: e => e.write('/f', bytes(9000, 10)), op: e => e.unlink('/f') },

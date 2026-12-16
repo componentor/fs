@@ -455,6 +455,19 @@ export class OPFSEngine {
     const entry = await this.getEntry(oldPath);
     if (!entry) return { status: ENOENT, data: null };
 
+    // What cannot replace what, as in VFSEngine.rename. Decided before anything is touched: this
+    // used to delete the target, whatever it was and whatever it held, and then copy.
+    const target = await this.getEntry(newPath);
+    if (entry.kind === 'directory') {
+      if (newPath.startsWith(oldPath === '/' ? '/' : oldPath + '/')) return { status: EINVAL, data: null };
+      if (target && target.kind !== 'directory') return { status: ENOTDIR, data: null };
+      if (target) {
+        for await (const _ of (target.handle as any).entries()) return { status: ENOTEMPTY, data: null };
+      }
+    } else if (target?.kind === 'directory') {
+      return { status: EISDIR, data: null };
+    }
+
     if (entry.kind === 'file') {
       // File rename: read → write new → delete old.
       const fh = entry.handle as FileSystemFileHandle;
@@ -468,15 +481,7 @@ export class OPFSEngine {
       const rm = await this.removeSourceWithRetry(() => this.unlink(oldPath));
       if (rm.status !== OK) return rm;
     } else {
-      // Directory rename: replace any existing target (Node semantics), then
-      // recursive copy → delete old.
-      const existingTarget = await this.getEntry(newPath);
-      if (existingTarget) {
-        const clear = existingTarget.kind === 'directory'
-          ? await this.rmdir(newPath, 1)
-          : await this.unlink(newPath);
-        if (clear.status !== OK) return clear;
-      }
+      // Directory rename: recursive copy → delete old. A target that exists is empty.
       const mkdirResult = await this.mkdir(newPath, 1);
       if (mkdirResult.status !== OK && mkdirResult.status !== EEXIST) return mkdirResult;
       await this.copyDirectoryContents(oldPath, newPath);

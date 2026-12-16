@@ -2242,7 +2242,13 @@ export class VFSEngine {
   }
 
   // ---- RENAME ----
-  rename(oldPath: string, newPath: string): { status: number } {
+  /**
+   * `replaceContents` is what builds before 4.3.8 did when a directory was renamed onto one that is
+   * not empty: everything in it was deleted. rename(2) and node refuse, and so does every caller now.
+   * It remains because a volume can still arrive with such a rename half done, which a mount
+   * completes ({@link completeDirectoryMove}), and the crash tests have to be able to make one.
+   */
+  rename(oldPath: string, newPath: string, replaceContents = false): { status: number } {
     oldPath = this.normalizePath(oldPath);
     newPath = this.normalizePath(newPath);
 
@@ -2278,7 +2284,7 @@ export class VFSEngine {
     if (parentStatus !== 0) return { status: parentStatus };
     const newParentIdx = this.takeParentHint(newPath); // resolved just now by ensureParent
 
-    // If target exists, remove it. For directory targets we MUST recursively
+    // If target exists, remove it. With `replaceContents` we MUST recursively
     // free every descendant inode and drop every descendant pathIndex entry —
     // otherwise the source's children get added on top, leaving a mix of
     // source children + leftover target children pointing at zombie inodes
@@ -2304,15 +2310,14 @@ export class VFSEngine {
     // and the OPFS mirror cannot represent a file-replaces-directory (a `write`
     // can't convert an OPFS directory into a file), so the mirror would silently
     // keep the stale directory tree. Reject the type-mismatch combinations the
-    // way Node does. (Replacing a non-empty *directory* with another directory
-    // is deliberately allowed — Vite's `.vite/deps_temp_<hash>` → `.vite/deps`
-    // commit relies on it, and the mirror handles it via renameDirInOPFS.)
+    // way Node does.
     if (existingIdx !== undefined || targetIsImplicitDir) {
       const srcIsDir = this.readInode(idx).type === INODE_TYPE.DIRECTORY;
       const dstIsDir = targetIsImplicitDir ||
         (existingIdx !== undefined && this.readInode(existingIdx).type === INODE_TYPE.DIRECTORY);
       if (srcIsDir && !dstIsDir) return { status: CODE_TO_STATUS.ENOTDIR };
       if (!srcIsDir && dstIsDir) return { status: CODE_TO_STATUS.EISDIR };
+      if (dstIsDir && !replaceContents && this.hasDescendants(newPath)) return { status: CODE_TO_STATUS.ENOTEMPTY };
     }
 
     const inode = this.readInode(idx);

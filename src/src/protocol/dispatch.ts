@@ -61,6 +61,38 @@ export function decodeMode(data: Uint8Array | null | undefined, fallback: number
   return decodeModeArg(data ?? null) ?? fallback;
 }
 
+/** Requests that name no path: they go by a descriptor, or by nothing. */
+const PATHLESS_OPS: ReadonlySet<number> = new Set([
+  OP.CLOSE, OP.FREAD, OP.FWRITE, OP.FSTAT, OP.FTRUNCATE, OP.FSYNC, OP.FCHMOD, OP.FCHOWN, OP.FUTIMES,
+]);
+
+/** Requests that remove or replace what their path names. */
+const REPLACING_OPS: ReadonlySet<number> = new Set([
+  OP.UNLINK, OP.RMDIR, OP.RENAME, OP.COPY, OP.LINK, OP.WRITE, OP.APPEND, OP.TRUNCATE,
+]);
+
+/**
+ * The status to refuse a request's path with, or 0.
+ *
+ * An empty path is ENOENT, as in POSIX. The engines make every path absolute, which turned it into
+ * the root: `rm('', { recursive: true, force: true })` with a variable that happened to be empty
+ * emptied the volume. Checked where requests arrive, so no caller can get past it.
+ *
+ * Requests that destroy nothing still take it for the root. Node refuses those too, but programs
+ * written against this library list the root that way, or `mkdir -p` the empty parent of `/file`.
+ */
+export function refusePath(op: number, path: string, data: Uint8Array | null): number {
+  if (PATHLESS_OPS.has(op)) return 0;
+  if (path === '' && REPLACING_OPS.has(op)) return CODE_TO_STATUS.ENOENT;
+  if (path.includes('\0')) return EINVAL;
+  if (op === OP.RENAME || op === OP.COPY || op === OP.LINK) {
+    const second = data ? decodeSecondPath(data) : '';
+    if (second === '') return CODE_TO_STATUS.ENOENT;
+    if (second.includes('\0')) return EINVAL;
+  }
+  return 0;
+}
+
 /**
  * Decode one request and run it against `engine`.
  *
@@ -75,6 +107,8 @@ export function dispatchOp(
   path: string,
   data: Uint8Array | null
 ): EngineResult {
+  const refused = refusePath(op, path, data);
+  if (refused !== 0) return { status: refused };
   switch (op) {
     case OP.READ: return engine.read(path);
     case OP.WRITE: return engine.write(path, data ?? new Uint8Array(0), flags);

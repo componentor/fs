@@ -9,6 +9,7 @@
  * stale descendants surviving a rename, EXCL flags being ignored, etc.).
  */
 
+import { CODE_TO_STATUS } from '../src/errors.js';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { VFSEngine } from '../src/vfs/engine.js';
 
@@ -64,7 +65,7 @@ describe('implicit-dir target guards', () => {
     (engine as any).pathIndexGen++;
   }
 
-  it('rename over an implicit directory cleans up the implicit dir\'s descendants', () => {
+  it('rename over an implicit directory is refused: it is not empty', () => {
     makeImplicitDir('/dst', 'old.js', 'OLD');
     expect(engine.stat('/dst').status).toBe(0);
     expect(engine.read('/dst/old.js').status).toBe(0);
@@ -73,10 +74,10 @@ describe('implicit-dir target guards', () => {
     engine.write('/src/new.js', new TextEncoder().encode('NEW'));
 
     const r = engine.rename('/src', '/dst');
-    expect(r.status).toBe(0);
+    expect(r.status).toBe(CODE_TO_STATUS.ENOTEMPTY);
 
-    expect(new TextDecoder().decode(engine.read('/dst/new.js').data!)).toBe('NEW');
-    expect(engine.read('/dst/old.js').status).not.toBe(0);
+    expect(new TextDecoder().decode(engine.read('/src/new.js').data!)).toBe('NEW');
+    expect(new TextDecoder().decode(engine.read('/dst/old.js').data!)).toBe('OLD');
   });
 
   it('write at an implicit directory path returns EISDIR', () => {

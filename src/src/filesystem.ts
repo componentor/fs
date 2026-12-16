@@ -35,7 +35,7 @@ import { readdirSync as _readdirSync, readdir as _readdir } from './methods/read
 import { statSync as _statSync, lstatSync as _lstatSync, stat as _stat, lstat as _lstat } from './methods/stat.js';
 import { renameSync as _renameSync, rename as _rename } from './methods/rename.js';
 import { copyFileSync as _copyFileSync, copyFile as _copyFile } from './methods/copyFile.js';
-import { truncateSync as _truncateSync, truncate as _truncate } from './methods/truncate.js';
+import { truncateSync as _truncateSync, truncate as _truncate, toLength as _toLength } from './methods/truncate.js';
 import { accessSync as _accessSync, access as _access } from './methods/access.js';
 import { realpathSync as _realpathSync, realpath as _realpath } from './methods/realpath.js';
 import { chmodSync as _chmodSync, chmod as _chmod, fchmodSync as _fchmodSync, fchmod as _fchmod } from './methods/chmod.js';
@@ -64,7 +64,7 @@ import { watch as _watch, watchFile as _watchFile, unwatchFile as _unwatchFile, 
 import { globSync as _globSync, glob as _glob } from './methods/glob.js';
 import { join as pathJoin, dirname as pathDirname, toPathString, toRealpathString } from './path.js';
 import { createUtf8StreamClass, type Utf8StreamConstructor } from './utf8-stream.js';
-import { toUnixTimestamp } from './protocol/payloads.js';
+import { toUnixTimestamp, writePosition } from './protocol/payloads.js';
 import { createError, cpEisdirNotRecursive, cpTargetExists, cpSameSource, cpIntoSubdirectory, statusToError as _statusToError } from './errors.js';
 import { decodeStats as _decodeStats, decodeStatsBigInt as _decodeStatsBigInt } from './stats.js';
 import { constants } from './constants.js';
@@ -1555,7 +1555,9 @@ export class VFSFileSystem {
   }
 
   existsSync(filePath: PathLike): boolean {
-    return _existsSync(this._sync, toPathString(filePath));
+    let path: string;
+    try { path = toPathString(filePath); } catch { return false; } // node's never throws
+    return _existsSync(this._sync, path);
   }
 
   mkdirSync(filePath: PathLike, options?: MkdirOptions | Mode): string | undefined {
@@ -1912,7 +1914,7 @@ export class VFSFileSystem {
 
   writevSync(fd: number, buffers: Uint8Array[], position?: number | null): number {
     let totalWritten = 0;
-    let pos = position ?? null;
+    let pos = writePosition(position);
     for (const buf of buffers) {
       const bytesWritten = this.writeSync(fd, buf, 0, buf.byteLength, pos);
       totalWritten += bytesWritten;
@@ -3149,7 +3151,9 @@ class VFSPromises {
   }
 
   async exists(filePath: PathLike) {
-    return _exists(this._async, toPathString(filePath));
+    let path: string;
+    try { path = toPathString(filePath); } catch { return false; } // like existsSync
+    return _exists(this._async, path);
   }
 
   async chmod(filePath: PathLike, mode: Mode) {
@@ -3252,7 +3256,7 @@ class VFSPromises {
   }
 
   async ftruncate(fd: number, len: number = 0): Promise<void> {
-    const { status } = await this._async(OP.FTRUNCATE, '', 0, null, undefined, { fd, length: len });
+    const { status } = await this._async(OP.FTRUNCATE, '', 0, null, undefined, { fd, length: _toLength(len) });
     if (status !== 0) throw _statusToError(status, 'ftruncate', String(fd));
   }
 

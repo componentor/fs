@@ -2157,7 +2157,13 @@ var VFSEngine = class _VFSEngine {
     return { status: 0, data: buf.subarray(0, offset) };
   }
   // ---- RENAME ----
-  rename(oldPath, newPath) {
+  /**
+   * `replaceContents` is what builds before 4.3.8 did when a directory was renamed onto one that is
+   * not empty: everything in it was deleted. rename(2) and node refuse, and so does every caller now.
+   * It remains because a volume can still arrive with such a rename half done, which a mount
+   * completes ({@link completeDirectoryMove}), and the crash tests have to be able to make one.
+   */
+  rename(oldPath, newPath, replaceContents = false) {
     oldPath = this.normalizePath(oldPath);
     newPath = this.normalizePath(newPath);
     const idx = this.pathIndex.get(oldPath);
@@ -2178,6 +2184,7 @@ var VFSEngine = class _VFSEngine {
       const dstIsDir = targetIsImplicitDir || existingIdx !== void 0 && this.readInode(existingIdx).type === INODE_TYPE.DIRECTORY;
       if (srcIsDir && !dstIsDir) return { status: CODE_TO_STATUS.ENOTDIR };
       if (!srcIsDir && dstIsDir) return { status: CODE_TO_STATUS.EISDIR };
+      if (dstIsDir && !replaceContents && this.hasDescendants(newPath)) return { status: CODE_TO_STATUS.ENOTEMPTY };
     }
     const inode = this.readInode(idx);
     const slot = this.nameSlot(oldPath, idx);

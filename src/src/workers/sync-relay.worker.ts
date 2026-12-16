@@ -37,7 +37,7 @@ self.addEventListener('unhandledrejection', (e) => {
   console.error('[sync-relay] unhandled rejection:', reason?.message ?? String(reason), reason?.stack ?? '');
 });
 import { VOLUME_FILE, VOLUME_TMP_FILE } from '../vfs/layout.js';
-import { dispatchOp } from '../protocol/dispatch.js';
+import { dispatchOp, refusePath } from '../protocol/dispatch.js';
 import { workerFromSource, terminateWorker } from './worker-blob.js';
 // The OPFS mirror worker, embedded so this relay can start it without a resolvable URL.
 import opfsSyncSource from './inlined/opfs-sync.workertext';
@@ -387,6 +387,9 @@ async function handleRequestOPFS(reqTabId: string, buffer: ArrayBuffer): Promise
     console.error(`[sync-relay] decodeRequest failed in OPFS handler (bufLen=${buffer.byteLength}): ${err.message}`);
     return { status: -1 };
   }
+
+  const refused = refusePath(op, path, data);
+  if (refused !== 0) return { status: refused };
 
   let result: { status: number; data?: Uint8Array | null };
   let syncPath: string | undefined;

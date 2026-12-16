@@ -2159,7 +2159,13 @@ var VFSEngine = class _VFSEngine {
     return { status: 0, data: buf.subarray(0, offset) };
   }
   // ---- RENAME ----
-  rename(oldPath, newPath) {
+  /**
+   * `replaceContents` is what builds before 4.3.8 did when a directory was renamed onto one that is
+   * not empty: everything in it was deleted. rename(2) and node refuse, and so does every caller now.
+   * It remains because a volume can still arrive with such a rename half done, which a mount
+   * completes ({@link completeDirectoryMove}), and the crash tests have to be able to make one.
+   */
+  rename(oldPath, newPath, replaceContents = false) {
     oldPath = this.normalizePath(oldPath);
     newPath = this.normalizePath(newPath);
     const idx = this.pathIndex.get(oldPath);
@@ -2180,6 +2186,7 @@ var VFSEngine = class _VFSEngine {
       const dstIsDir = targetIsImplicitDir || existingIdx !== void 0 && this.readInode(existingIdx).type === INODE_TYPE.DIRECTORY;
       if (srcIsDir && !dstIsDir) return { status: CODE_TO_STATUS.ENOTDIR };
       if (!srcIsDir && dstIsDir) return { status: CODE_TO_STATUS.EISDIR };
+      if (dstIsDir && !replaceContents && this.hasDescendants(newPath)) return { status: CODE_TO_STATUS.ENOTEMPTY };
     }
     const inode = this.readInode(idx);
     const slot = this.nameSlot(oldPath, idx);
@@ -3003,6 +3010,8 @@ var TYPE_DIRECTORY = 2;
 var OK = 0;
 var ENOENT = 1;
 var EEXIST = 2;
+var EISDIR = 3;
+var ENOTDIR = 4;
 var ENOTEMPTY = 5;
 var EINVAL = 7;
 var EBADF = 8;
@@ -3334,6 +3343,16 @@ var OPFSEngine = class {
     if (oldPath === newPath) return { status: OK, data: null };
     const entry = await this.getEntry(oldPath);
     if (!entry) return { status: ENOENT, data: null };
+    const target = await this.getEntry(newPath);
+    if (entry.kind === "directory") {
+      if (newPath.startsWith(oldPath === "/" ? "/" : oldPath + "/")) return { status: EINVAL, data: null };
+      if (target && target.kind !== "directory") return { status: ENOTDIR, data: null };
+      if (target) {
+        for await (const _ of target.handle.entries()) return { status: ENOTEMPTY, data: null };
+      }
+    } else if (target?.kind === "directory") {
+      return { status: EISDIR, data: null };
+    }
     if (entry.kind === "file") {
       const fh = entry.handle;
       const file = await fh.getFile();
@@ -3343,11 +3362,6 @@ var OPFSEngine = class {
       const rm = await this.removeSourceWithRetry(() => this.unlink(oldPath));
       if (rm.status !== OK) return rm;
     } else {
-      const existingTarget = await this.getEntry(newPath);
-      if (existingTarget) {
-        const clear = existingTarget.kind === "directory" ? await this.rmdir(newPath, 1) : await this.unlink(newPath);
-        if (clear.status !== OK) return clear;
-      }
       const mkdirResult = await this.mkdir(newPath, 1);
       if (mkdirResult.status !== OK && mkdirResult.status !== EEXIST) return mkdirResult;
       await this.copyDirectoryContents(oldPath, newPath);
@@ -4203,7 +4217,7 @@ function decodeModeArg(data) {
   return tooShort(data, 4) ? null : viewOf(data).getUint32(0, true);
 }
 function decodeTruncateArgs(data) {
-  return tooShort(data, 8) ? null : viewOf(data).getFloat64(0, true);
+  return tooShort(data, 8) ? null : lengthOrNull(viewOf(data).getFloat64(0, true));
 }
 function decodeChownArgs(data) {
   if (tooShort(data, 8)) return null;
@@ -4224,16 +4238,23 @@ function decodeFreadArgs(data) {
   const pos = dv.getFloat64(8, true);
   return { fd: dv.getUint32(0, true), length: dv.getUint32(4, true), position: pos === -1 ? null : pos };
 }
+function writePosition(position) {
+  return Number.isSafeInteger(position) && position >= 0 ? position : null;
+}
+function lengthOrNull(len) {
+  return Number.isSafeInteger(len) ? len : null;
+}
 function decodeFwriteArgs(data) {
   if (tooShort(data, 12)) return null;
   const dv = viewOf(data);
   const pos = dv.getFloat64(4, true);
-  return { fd: dv.getUint32(0, true), position: pos === -1 ? null : pos, bytes: data.subarray(12) };
+  return { fd: dv.getUint32(0, true), position: writePosition(pos), bytes: data.subarray(12) };
 }
 function decodeFtruncateArgs(data) {
   if (tooShort(data, 12)) return null;
   const dv = viewOf(data);
-  return { fd: dv.getUint32(0, true), len: dv.getFloat64(4, true) };
+  const len = lengthOrNull(dv.getFloat64(4, true));
+  return len === null ? null : { fd: dv.getUint32(0, true), len };
 }
 function decodeFchmodArgs(data) {
   if (tooShort(data, 8)) return null;
@@ -4259,7 +4280,41 @@ var NOFOLLOW = 1;
 function decodeMode(data, fallback) {
   return decodeModeArg(data ?? null) ?? fallback;
 }
+var PATHLESS_OPS = /* @__PURE__ */ new Set([
+  OP.CLOSE,
+  OP.FREAD,
+  OP.FWRITE,
+  OP.FSTAT,
+  OP.FTRUNCATE,
+  OP.FSYNC,
+  OP.FCHMOD,
+  OP.FCHOWN,
+  OP.FUTIMES
+]);
+var REPLACING_OPS = /* @__PURE__ */ new Set([
+  OP.UNLINK,
+  OP.RMDIR,
+  OP.RENAME,
+  OP.COPY,
+  OP.LINK,
+  OP.WRITE,
+  OP.APPEND,
+  OP.TRUNCATE
+]);
+function refusePath(op, path, data) {
+  if (PATHLESS_OPS.has(op)) return 0;
+  if (path === "" && REPLACING_OPS.has(op)) return CODE_TO_STATUS.ENOENT;
+  if (path.includes("\0")) return EINVAL2;
+  if (op === OP.RENAME || op === OP.COPY || op === OP.LINK) {
+    const second = data ? decodeSecondPath(data) : "";
+    if (second === "") return CODE_TO_STATUS.ENOENT;
+    if (second.includes("\0")) return EINVAL2;
+  }
+  return 0;
+}
 function dispatchOp(engine2, tabId2, op, flags, path, data) {
+  const refused = refusePath(op, path, data);
+  if (refused !== 0) return { status: refused };
   switch (op) {
     case OP.READ:
       return engine2.read(path);
@@ -4719,6 +4774,8 @@ async function handleRequestOPFS(reqTabId, buffer) {
     console.error(`[sync-relay] decodeRequest failed in OPFS handler (bufLen=${buffer.byteLength}): ${err.message}`);
     return { status: -1 };
   }
+  const refused = refusePath(op, path, data);
+  if (refused !== 0) return { status: refused };
   let result;
   let syncPath;
   let syncNewPath;

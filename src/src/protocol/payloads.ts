@@ -180,7 +180,7 @@ export function decodeModeArg(data: Uint8Array | null): number | null {
 
 /** `[len: f64]`. */
 export function decodeTruncateArgs(data: Uint8Array | null): number | null {
-  return tooShort(data, 8) ? null : viewOf(data!).getFloat64(0, true);
+  return tooShort(data, 8) ? null : lengthOrNull(viewOf(data!).getFloat64(0, true));
 }
 
 /** `[uid: u32][gid: u32]`. */
@@ -210,19 +210,34 @@ export function decodeFreadArgs(data: Uint8Array | null): { fd: number; length: 
   return { fd: dv.getUint32(0, true), length: dv.getUint32(4, true), position: pos === -1 ? null : pos };
 }
 
+/**
+ * Where a write goes, as node decides it: anything that is not a whole, safe, non-negative number
+ * (`NaN`, `1.5`, `Infinity`, `-1`) means the descriptor's own position. Taken at its word, a `NaN`
+ * became the file's size, which emptied the file and cost it at the next mount.
+ */
+export function writePosition(position: unknown): number | null {
+  return Number.isSafeInteger(position) && (position as number) >= 0 ? position as number : null;
+}
+
+/** A file's new length, or null when it cannot be one. */
+function lengthOrNull(len: number): number | null {
+  return Number.isSafeInteger(len) ? len : null;
+}
+
 /** `[fd: u32][pos: f64][bytes…]`. `bytes` is a view into the request buffer, not a copy. */
 export function decodeFwriteArgs(data: Uint8Array | null): { fd: number; position: number | null; bytes: Uint8Array } | null {
   if (tooShort(data, 12)) return null;
   const dv = viewOf(data!);
   const pos = dv.getFloat64(4, true);
-  return { fd: dv.getUint32(0, true), position: pos === -1 ? null : pos, bytes: data!.subarray(12) };
+  return { fd: dv.getUint32(0, true), position: writePosition(pos), bytes: data!.subarray(12) };
 }
 
 /** `[fd: u32][len: f64]`. */
 export function decodeFtruncateArgs(data: Uint8Array | null): { fd: number; len: number } | null {
   if (tooShort(data, 12)) return null;
   const dv = viewOf(data!);
-  return { fd: dv.getUint32(0, true), len: dv.getFloat64(4, true) };
+  const len = lengthOrNull(dv.getFloat64(4, true));
+  return len === null ? null : { fd: dv.getUint32(0, true), len };
 }
 
 /** `[fd: u32][mode: u32]`. */

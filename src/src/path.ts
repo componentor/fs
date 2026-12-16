@@ -4,7 +4,7 @@
  */
 
 import type { PathLike } from './types.js';
-import { invalidArgType } from './errors.js';
+import { invalidArgType, invalidArgValue } from './errors.js';
 
 /**
  * Normalize a PathLike value (string, Uint8Array, or URL) to a plain string.
@@ -12,16 +12,25 @@ import { invalidArgType } from './errors.js';
  * URL must use the file: protocol and the pathname is used.
  */
 export function toPathString(p: PathLike): string {
-  if (typeof p === 'string') return p;
-  if (p instanceof Uint8Array) return new TextDecoder().decode(p);
+  if (typeof p === 'string') return withoutNul(p);
+  if (p instanceof Uint8Array) return withoutNul(new TextDecoder().decode(p));
   if (typeof URL !== 'undefined' && p instanceof URL) {
     if (p.protocol !== 'file:') {
       throw new TypeError('The URL must use the file: protocol');
     }
-    return decodeURIComponent(p.pathname);
+    return withoutNul(decodeURIComponent(p.pathname));
   }
   // Carries `ERR_INVALID_ARG_TYPE`, as node's does — callers branch on the code, not the text.
   throw invalidArgType('path', 'string or an instance of Uint8Array or URL', p);
+}
+
+/**
+ * A name cannot hold a null byte: node refuses one, and here it was stored as given and then, at
+ * the next mount, taken for a damaged entry and left out. The file was gone after a reload.
+ */
+function withoutNul(p: string): string {
+  if (p.includes('\0')) throw invalidArgValue('path', p, 'must be a string, Uint8Array, or URL without null bytes');
+  return p;
 }
 
 /**
@@ -33,10 +42,9 @@ export function toPathString(p: PathLike): string {
  * make working node code fail against this library, so realpath keeps the loose form.
  */
 export function toRealpathString(p: PathLike): string {
-  if (typeof p === 'string') return p;
-  if (p instanceof Uint8Array) return new TextDecoder().decode(p);
+  if (typeof p === 'string' || p instanceof Uint8Array) return toPathString(p);
   if (typeof URL !== 'undefined' && p instanceof URL) return toPathString(p);
-  return String(p);
+  return withoutNul(String(p));
 }
 
 export const sep = '/';

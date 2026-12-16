@@ -5,11 +5,12 @@ import type {
 import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { OP, encodeRequest, encodeRequestU32 } from '../protocol/opcodes.js';
 import { statusToError, invalidArgValue } from '../errors.js';
-import { toEpochMs } from '../protocol/payloads.js';
+import { toLength } from './truncate.js';
 import { toWriteData, toWriteDataAsync } from './data-arg.js';
 import { parseFileMode, encodeMode } from './mode.js';
 import {
   encodeFdPayload, encodeFreadPayload, encodeFwritePayload, encodeFtruncatePayload,
+  toEpochMs, writePosition,
 } from '../protocol/payloads.js';
 import { decodeStats, decodeStatsBigInt } from '../stats.js';
 import { decodeBuffer, encodeString } from '../encoding.js';
@@ -187,7 +188,7 @@ export function ftruncateSync(
   fd: number,
   len: number = 0
 ): void {
-  const buf = encodeRequest(OP.FTRUNCATE, '', 0, encodeFtruncatePayload(fd, len));
+  const buf = encodeRequest(OP.FTRUNCATE, '', 0, encodeFtruncatePayload(fd, toLength(len)));
   const { status } = syncRequest(buf);
   if (status !== 0) throw statusToError(status, 'ftruncate', String(fd));
 }
@@ -310,7 +311,7 @@ export function createFileHandle(fd: number, asyncRequest: AsyncRequestFn): File
 
     async writev(buffers: Uint8Array[], position?: number | null) {
       let totalWritten = 0;
-      let pos = position ?? null;
+      let pos = writePosition(position);
       for (const buf of buffers) {
         const { bytesWritten } = await this.write(buf, 0, buf.byteLength, pos);
         totalWritten += bytesWritten;
@@ -343,7 +344,7 @@ export function createFileHandle(fd: number, asyncRequest: AsyncRequestFn): File
     },
 
     async truncate(len = 0) {
-      const { status } = await asyncRequest(OP.FTRUNCATE, '', 0, null, undefined, { fd, length: len });
+      const { status } = await asyncRequest(OP.FTRUNCATE, '', 0, null, undefined, { fd, length: toLength(len) });
       if (status !== 0) throw statusToError(status, 'ftruncate', String(fd));
     },
 

@@ -13,6 +13,7 @@
  * the VFS, so the destination path holds the content and the source is gone.
  */
 
+import { CODE_TO_STATUS } from '../src/errors.js';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { VFSEngine } from '../src/vfs/engine.js';
 import {
@@ -102,20 +103,24 @@ describe('engine.rename POSIX type-conflict guards', () => {
     expect(engine.read('/d/x').status).toBe(0);
   });
 
-  it('still allows file→file and dir→dir (incl. non-empty target) replacement', () => {
+  it('allows file→file and dir→empty dir, and refuses a dir that is not empty', () => {
     engine.write('/src.txt', enc.encode('new'));
     engine.write('/dst.txt', enc.encode('old'));
     expect(engine.rename('/src.txt', '/dst.txt').status).toBe(0);
     expect(dec.decode(engine.read('/dst.txt').data!)).toBe('new');
 
-    // dir → non-empty dir replace is deliberately permitted (Vite deps commit).
+    // Vite's deps commit moves the old directory aside first, so it does not need more than this.
     engine.mkdir('/srcdir');
     engine.write('/srcdir/keep.js', enc.encode('keep'));
     engine.mkdir('/dstdir');
     engine.write('/dstdir/stale.js', enc.encode('stale'));
+    expect(engine.rename('/srcdir', '/dstdir').status).toBe(CODE_TO_STATUS.ENOTEMPTY);
+    expect(engine.read('/srcdir/keep.js').status).toBe(0);
+    expect(engine.read('/dstdir/stale.js').status).toBe(0);
+
+    expect(engine.unlink('/dstdir/stale.js').status).toBe(0);
     expect(engine.rename('/srcdir', '/dstdir').status).toBe(0);
     expect(engine.read('/dstdir/keep.js').status).toBe(0);
-    expect(engine.read('/dstdir/stale.js').status).not.toBe(0); // replaced, not merged
   });
 });
 
