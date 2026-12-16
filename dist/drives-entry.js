@@ -222,6 +222,8 @@ var TreeDrive = class {
     this.label = label;
     this.nodes.set("/", { type: "dir", mtimeMs: this.now(), ctimeMs: this.now(), children: /* @__PURE__ */ new Set() });
   }
+  id;
+  label;
   capabilities = { writable: true, streaming: true, nativeSync: false, watch: false, syncBadges: false };
   state = "ready";
   nodes = /* @__PURE__ */ new Map();
@@ -736,6 +738,9 @@ var LocalFolderDrive = class {
     this.root = root;
     if (root) this.state = "ready";
   }
+  id;
+  label;
+  root;
   kind = "localfolder";
   icon = "usb";
   capabilities = { writable: true, streaming: true, nativeSync: false, watch: false, syncBadges: false };
@@ -997,6 +1002,10 @@ var SyncEngine = class {
     this.local = local;
     this.localPath = localPath;
   }
+  remote;
+  remotePath;
+  local;
+  localPath;
   /** live per-path status (rel → status), readable by the UI between syncs. */
   statuses = /* @__PURE__ */ new Map();
   running = false;

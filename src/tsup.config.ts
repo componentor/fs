@@ -11,7 +11,8 @@ export default defineConfig({
   outDir: '../dist',
   format: ['esm'],
   outExtension: () => ({ js: '.js' }),
-  dts: true,
+  // The declarations come from tsc itself: see the types stage in scripts/build.mjs.
+  dts: false,
   splitting: false,
   sourcemap: true,
   treeshake: true,

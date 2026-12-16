@@ -1,5 +1,5 @@
 /**
- * Three-stage build, because the workers are embedded in the bundles that start them.
+ * Build in stages, because the workers are embedded in the bundles that start them.
  *
  * Order matters and is not obvious:
  *
@@ -7,6 +7,8 @@
  *      main thread — so its source has to exist as text before the relay is bundled.
  *   2. The relays and the repair worker are bundled, with opfs-sync's text embedded in the relay.
  *   3. The main entries are bundled, with the relays' and repair's text embedded in them.
+ *   4. The declarations are written by `tsc`, one file per module. Bundling them into one needs the
+ *      compiler's JavaScript API, which TypeScript 7 no longer has.
  *
  * Each stage emits a `.workertext` file that the next stage imports as a plain string (esbuild's
  * `text` loader — see the `loader` option in each tsup config). Those files are build artifacts,
@@ -22,7 +24,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build as esbuildBuild, transform } from 'esbuild';
@@ -34,6 +36,43 @@ const inlineDir = join(srcRoot, 'src', 'workers', 'inlined');
 
 function tsup(config) {
   execFileSync('npx', ['tsup', '--config', config], { cwd: srcRoot, stdio: 'inherit' });
+}
+
+/**
+ * Write the declarations of `entries` and of every module they reach to `dist/types`, with a
+ * `dist/<entry>.d.mts` in front of each, which is what package.json points at.
+ */
+function emitTypes(entries) {
+  const dist = join(srcRoot, '..', 'dist');
+  const types = join(dist, 'types');
+  rmSync(types, { recursive: true, force: true });
+  execFileSync('npx', [
+    'tsc', '-p', 'tsconfig.json', '--emitDeclarationOnly', '--declarationMap', 'false', '--outDir', types,
+  ], { cwd: srcRoot, stdio: 'inherit' });
+
+  const reached = new Set();
+  const visit = (file) => {
+    if (reached.has(file)) return;
+    reached.add(file);
+    const text = readFileSync(file, 'utf8');
+    for (const [, from, inline] of text.matchAll(/(?:from|^import)\s+['"](\.[^'"]+)['"]|import\(['"](\.[^'"]+)['"]\)/gm)) {
+      visit(join(dirname(file), (from ?? inline).replace(/\.js$/, '.d.ts')));
+    }
+  };
+  for (const entry of entries) {
+    visit(join(types, `${entry}.d.ts`));
+    writeFileSync(join(dist, `${entry}.d.mts`), `export * from './types/${entry}.js';\n`);
+  }
+  // The engine, the workers and the rest are nobody's business but ours.
+  for (const name of readdirSync(types, { recursive: true })) {
+    const file = join(types, name);
+    if (name.endsWith('.d.ts') && !reached.has(file)) rmSync(file);
+  }
+  for (const name of readdirSync(types, { recursive: true }).sort().reverse()) {
+    const path = join(types, name);
+    if (statSync(path).isDirectory() && readdirSync(path).length === 0) rmSync(path, { recursive: true });
+  }
+  console.log(`  ${reached.size} declaration files`);
 }
 
 /** Minify a built worker and write it where the next stage will import it as text. */
@@ -52,18 +91,21 @@ async function embed(name) {
   console.log(`  embed ${name.padEnd(12)} ${(source.length / 1024).toFixed(0)}KB → ${(code.length / 1024).toFixed(0)}KB minified (−${pct}%)`);
 }
 
-console.log('\n[1/3] nested worker');
+console.log('\n[1/4] nested worker');
 tsup('tsup.nested.config.ts');
 await embed('opfs-sync');
 
-console.log('\n[2/3] relays, repair, service worker');
+console.log('\n[2/4] relays, repair, service worker');
 tsup('tsup.workers.config.ts');
 await embed('sync-relay');
 await embed('async-relay');
 await embed('repair');
 
-console.log('\n[3/3] main entries');
+console.log('\n[3/4] main entries');
 tsup('tsup.config.ts');
+
+console.log('\n[4/4] types');
+emitTypes(['index', 'drives-entry']);
 
 // ── demo: isomorphic-git, bundled same-origin ────────────────────────────────
 //

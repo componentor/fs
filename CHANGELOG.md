@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.3.9
+
+**Safari 27: files reach the OPFS mirror again.**
+
+- **Fixed: on WebKit 27.2 nothing written in `hybrid` mode, the default, reached the real OPFS files.** The volume itself was right and nothing in it was lost; only the mirror stood still. That WebKit runs no timer at all in a worker that keeps posting messages to itself, and the relay's loop did, between requests. Everything the relay does on a timer stopped: the mirror's 50ms write debounce, the heartbeat, and the deadlines that keep a second tab from waiting forever. On WebKit the loop now waits for a timer instead of a message at least every 50ms, which lets all that are due run. Chromium and Firefox take turns by themselves and are unchanged. A file written while the mirror stood still is mirrored the next time it is written.
+- **Types are one file per module now**, under `dist/types`, written by the TypeScript compiler itself. `index.d.mts` and `drives-entry.d.mts` are where they were and export the same; checked against 4.3.8 with TypeScript 5.9, 6.0 and 7.0.
+- **Development:** TypeScript 7, Vitest 5, tsup 9, Playwright 1.66. The browser suite runs on Chromium 160, Firefox 162 and WebKit 27.2, which is how the above was found.
+
 ## 4.3.8
 
 **Four calls that could destroy files, where node refuses them.**

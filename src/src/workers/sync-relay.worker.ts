@@ -175,7 +175,24 @@ function spinningNeeded(): boolean {
 const yieldChannel = new MessageChannel();
 yieldChannel.port2.start();
 
+/**
+ * How often, at the least, a yield on WebKit waits for a timer instead of the ping.
+ *
+ * Since Safari 27, WebKit runs no timer at all in a worker that keeps posting messages to itself,
+ * which is what a loop of pings is. (Chromium and Gecko take turns.) Everything this worker does on
+ * a timer stopped with it: the mirror's write debounce, so nothing reached the OPFS files, the
+ * heartbeat, and a follower's deadlines. One turn lets every timer that is due run.
+ */
+const TIMER_TURN_MS = 50;
+let lastTimerTurn = 0;
+
 function yieldToEventLoop(): Promise<void> {
+  if (IS_WEBKIT && performance.now() - lastTimerTurn >= TIMER_TURN_MS) {
+    return new Promise(resolve => setTimeout(() => {
+      lastTimerTurn = performance.now();
+      resolve();
+    }, 0));
+  }
   return new Promise(resolve => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;

@@ -46,6 +46,7 @@ var MirrorEchoTracker = class {
   constructor(now = Date.now) {
     this.now = now;
   }
+  now;
   pending = /* @__PURE__ */ new Set();
   pendingRemovals = /* @__PURE__ */ new Set();
   completed = /* @__PURE__ */ new Map();

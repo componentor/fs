@@ -1,6 +1,6 @@
 {
   "name": "@componentor/fs",
-  "version": "4.3.8",
+  "version": "4.3.9",
   "description": "Node's fs in the browser, including a real synchronous readFileSync/writeFileSync, stored in OPFS. Handles the workers, cross-tab locking and encodings for you.",
   "license": "MIT",
   "author": "Componentor",
@@ -51,18 +51,18 @@
     "prepublishOnly": "npm run verify"
   },
   "devDependencies": {
-    "@isomorphic-git/lightning-fs": "^4.6.0",
-    "@playwright/test": "^1.40.0",
-    "@types/node": "^25.0.3",
-    "@vitest/browser": "^4.0.16",
-    "@vitest/browser-playwright": "^4.0.16",
+    "@isomorphic-git/lightning-fs": "^4.10.5",
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^26.6.12",
+    "@vitest/browser": "^5.1.2",
+    "@vitest/browser-playwright": "^5.1.2",
     "buffer": "^6.0.3",
     "events": "^3.3.0",
-    "isomorphic-git": "^1.41.3",
-    "playwright": "^1.40.0",
-    "tsup": "^8.0.0",
-    "typescript": "^5.3.0",
-    "vitest": "^4.0.16"
+    "isomorphic-git": "^1.45.12",
+    "playwright": "^1.66.0",
+    "tsup": "^9.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   },
   "keywords": [
     "opfs",
