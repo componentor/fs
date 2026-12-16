@@ -1908,12 +1908,18 @@ export class VFSEngine {
 
   // ---- UNLINK ----
   unlink(path: string): { status: number } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
+    const trailingSlash = path.length > 1 && (path.endsWith('/') || path.endsWith('/.'));
     path = this.normalizePath(path);
     const idx = this.pathIndex.get(path);
-    if (idx === undefined) return { status: CODE_TO_STATUS.ENOENT };
+    if (idx === undefined) {
+      if (trailingSlash && this.isImplicitDirectory(path)) return { status: CODE_TO_STATUS.EISDIR };
+      return { status: CODE_TO_STATUS.ENOENT };
+    }
 
     const inode = this.readInode(idx);
     if (inode.type === INODE_TYPE.DIRECTORY) return { status: CODE_TO_STATUS.EISDIR };
+    if (trailingSlash) return { status: CODE_TO_STATUS.ENOTDIR };
 
     const parentIdx = this.nameParent[this.nameSlot(path, idx)] - 1; // read before the slot is freed
 
@@ -2086,6 +2092,8 @@ export class VFSEngine {
 
   // ---- RMDIR ----
   rmdir(path: string, flags: number = 0): { status: number } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
+    if (path === '.' || path.endsWith('/.')) return { status: CODE_TO_STATUS.EINVAL };
     path = this.normalizePath(path);
     const recursive = (flags & 1) !== 0;
     const idx = this.pathIndex.get(path);
@@ -2455,6 +2463,7 @@ export class VFSEngine {
 
   // ---- ACCESS ----
   access(path: string, mode: number = 0): { status: number } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
     path = this.normalizePath(path);
     const idx = this.resolvePathComponents(path, true);
     if (idx === undefined) {
@@ -2662,6 +2671,8 @@ export class VFSEngine {
    * different mode leaves its permissions alone, matching open(2) and Node.
    */
   open(path: string, flags: number, tabId: string, reqMode: number = 0o666): { status: number; data: Uint8Array | null } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT, data: null };
+    const trailingSlash = path.length > 1 && (path.endsWith('/') || path.endsWith('/.'));
     path = this.normalizePath(path);
 
     const hasCreate = (flags & 64) !== 0;  // O_CREAT
@@ -2669,6 +2680,9 @@ export class VFSEngine {
     const hasExcl = (flags & 128) !== 0;    // O_EXCL
 
     let idx = this.resolvePathComponents(path, true);
+    if (trailingSlash && idx !== undefined && this.readInode(idx).type !== INODE_TYPE.DIRECTORY) {
+      return { status: CODE_TO_STATUS.ENOTDIR, data: null };
+    }
 
     if (idx === undefined) {
       // As in write(): the path may be a symlink whose target does not exist yet. O_CREAT must
@@ -2843,6 +2857,7 @@ export class VFSEngine {
    * Payload: [type u32][bsize u32][blocks u32][bfree u32][files u32][ffree u32].
    */
   statfs(path: string = '/'): { status: number; data: Uint8Array | null } {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT, data: null };
     // Node resolves the path first: statfs on something that is not there is ENOENT, not a
     // report about the volume. We answered regardless of the path, which made a typo look like
     // a healthy filesystem.

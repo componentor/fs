@@ -1,5 +1,22 @@
 # Changelog
 
+## 4.4.1
+
+**`glob`, trailing-slash, bounds, and option-validation parity with `node:fs`.**
+
+- **`glob` / `globSync`:**
+  - Excludes leading-dot entries (dotfiles) unless the pattern segment explicitly starts with `.`.
+  - Uses `lstat` so symlinks to directories are not traversed by `**`, dangling symlinks still match `**`, and `withFileTypes` reports symlinks with `isSymbolicLink() === true` / `isDirectory() === false`.
+  - `glob('**')` now reports `'.'` for the root directory instead of its absolute path.
+- **Trailing slashes & empty paths:**
+  - `open('/file/')` and `rm('/file/')` now fail with `ENOTDIR`; `rmdir('/dir/.')` now fails with `EINVAL`.
+  - Empty paths (`""`) in `open`, `access`, and `statfs` now fail with `ENOENT`.
+- **`readSync` / `writeSync` bounds:**
+  - Validates `offset`, `length` (both), and `position` (`readSync`) against buffer bounds and integer range (`ERR_OUT_OF_RANGE` / `ERR_INVALID_ARG_TYPE`).
+- **Option validation:**
+  - `statfs` / `statfsSync` / `promises.statfs` now require `path` (`ERR_INVALID_ARG_TYPE` on `undefined`).
+  - Validates `mode` in `access`, `options`/`recursive`/`maxRetries`/`retryDelay` in `rm` and `rmdir`, `options` in `mkdtemp`, and `options`/`encoding`/`signal` in `watch`.
+
 ## 4.4.0
 
 **Deeper `node:fs` parity across `FileHandle`, `Dir`, `cp`, `readdir`, streams, and error codes.**

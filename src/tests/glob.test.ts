@@ -91,7 +91,7 @@ function createMockSyncRequest(mockFs: MockFS) {
       return { status: 0, data: encodeMockNames(names) };
     }
 
-    if (op === OP.STAT) {
+    if (op === OP.STAT || op === OP.LSTAT) {
       // Find the entry in parent dir
       const lastSlash = path.lastIndexOf('/');
       const parentDir = lastSlash <= 0 ? '/' : path.substring(0, lastSlash);

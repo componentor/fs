@@ -1944,11 +1944,17 @@ var VFSEngine = class _VFSEngine {
   }
   // ---- UNLINK ----
   unlink(path) {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
+    const trailingSlash = path.length > 1 && (path.endsWith("/") || path.endsWith("/."));
     path = this.normalizePath(path);
     const idx = this.pathIndex.get(path);
-    if (idx === void 0) return { status: CODE_TO_STATUS.ENOENT };
+    if (idx === void 0) {
+      if (trailingSlash && this.isImplicitDirectory(path)) return { status: CODE_TO_STATUS.EISDIR };
+      return { status: CODE_TO_STATUS.ENOENT };
+    }
     const inode = this.readInode(idx);
     if (inode.type === INODE_TYPE.DIRECTORY) return { status: CODE_TO_STATUS.EISDIR };
+    if (trailingSlash) return { status: CODE_TO_STATUS.ENOTDIR };
     const parentIdx = this.nameParent[this.nameSlot(path, idx)] - 1;
     this.removeName(path, idx);
     this.pathIndexGen++;
@@ -2067,6 +2073,8 @@ var VFSEngine = class _VFSEngine {
   }
   // ---- RMDIR ----
   rmdir(path, flags = 0) {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
+    if (path === "." || path.endsWith("/.")) return { status: CODE_TO_STATUS.EINVAL };
     path = this.normalizePath(path);
     const recursive = (flags & 1) !== 0;
     const idx = this.pathIndex.get(path);
@@ -2282,6 +2290,7 @@ var VFSEngine = class _VFSEngine {
   }
   // ---- ACCESS ----
   access(path, mode = 0) {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT };
     path = this.normalizePath(path);
     const idx = this.resolvePathComponents(path, true);
     if (idx === void 0) {
@@ -2445,11 +2454,16 @@ var VFSEngine = class _VFSEngine {
    * different mode leaves its permissions alone, matching open(2) and Node.
    */
   open(path, flags, tabId2, reqMode = 438) {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT, data: null };
+    const trailingSlash = path.length > 1 && (path.endsWith("/") || path.endsWith("/."));
     path = this.normalizePath(path);
     const hasCreate = (flags & 64) !== 0;
     const hasTrunc = (flags & 512) !== 0;
     const hasExcl = (flags & 128) !== 0;
     let idx = this.resolvePathComponents(path, true);
+    if (trailingSlash && idx !== void 0 && this.readInode(idx).type !== INODE_TYPE.DIRECTORY) {
+      return { status: CODE_TO_STATUS.ENOTDIR, data: null };
+    }
     if (idx === void 0) {
       const linkTarget = this.resolveDanglingLink(path);
       if (linkTarget === null) return { status: CODE_TO_STATUS.ELOOP, data: null };
@@ -2572,6 +2586,7 @@ var VFSEngine = class _VFSEngine {
    * Payload: [type u32][bsize u32][blocks u32][bfree u32][files u32][ffree u32].
    */
   statfs(path = "/") {
+    if (!path) return { status: CODE_TO_STATUS.ENOENT, data: null };
     path = this.normalizePath(path);
     if (this.resolvePathComponents(path, true) === void 0 && !this.isImplicitDirectory(path)) {
       return { status: this.resolveFailureStatus(), data: null };

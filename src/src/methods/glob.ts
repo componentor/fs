@@ -3,7 +3,7 @@ import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { readdirSync, readdir } from './readdir.js';
 import { Dirent as DirentClass } from '../stats-classes.js';
 import { INODE_TYPE } from '../vfs/layout.js';
-import { statSync, stat } from './stat.js';
+import { statSync, stat, lstatSync, lstat } from './stat.js';
 
 // ============================================================================
 // Glob pattern matching
@@ -160,8 +160,15 @@ function joinPath(base: string, name: string): string {
  */
 function toResultPath(fullPath: string, cwd: string, patternIsAbsolute: boolean): string {
   if (patternIsAbsolute) return fullPath;
-  const base = cwd === '/' ? '/' : cwd.replace(/\/+$/, '') + '/';
+  const normCwd = cwd === '/' ? '/' : cwd.replace(/\/+$/, '');
+  if (fullPath === normCwd) return '.';
+  const base = normCwd === '/' ? '/' : normCwd + '/';
   return fullPath.startsWith(base) ? fullPath.slice(base.length) : fullPath;
+}
+
+/** Node's glob skips leading-dot entries unless the pattern segment explicitly starts with `.`. */
+function patternMatchesDot(seg: string): boolean {
+  return seg.startsWith('.') || seg.startsWith('\\.');
 }
 
 function normalizeCwd(cwd: string | URL | undefined): string {
@@ -289,13 +296,12 @@ export function globSync(
     if (withFileTypes) {
       if (!resultsSet.has(fullPath)) {
         resultsSet.add(fullPath);
-        // Stat to determine type. This matches Node, which exposes Dirents for matches.
+        // lstat to determine type without following symlinks (matches Node's Dirent).
         let isDir = false, isSymlink = false;
         try {
-          const s = statSync(syncRequest, fullPath);
+          const s = lstatSync(syncRequest, fullPath);
           isDir = s.isDirectory();
-          // statSync follows symlinks — our VFS lstat would distinguish, but we
-          // keep it simple here.
+          isSymlink = s.isSymbolicLink();
         } catch { /* treat as file */ }
         const slash = fullPath.lastIndexOf('/');
         const parent = slash <= 0 ? '/' : fullPath.slice(0, slash);
@@ -334,10 +340,11 @@ export function globSync(
       }
 
       for (const entry of entries) {
+        if (entry.startsWith('.')) continue;
         const full = joinPath(dir, entry);
-        let isDir: boolean;
+        let isDir = false;
         try {
-          isDir = statSync(syncRequest, full).isDirectory();
+          isDir = lstatSync(syncRequest, full).isDirectory();
         } catch { continue }
 
         if (isDir && !blocked(full, true)) {
@@ -357,7 +364,9 @@ export function globSync(
     } catch { return }
 
     const re = segmentToRegex(seg);
+    const allowDot = patternMatchesDot(seg);
     for (const entry of entries) {
+      if (entry.startsWith('.') && !allowDot) continue;
       if (!re.test(entry)) continue;
       const full = joinPath(dir, entry);
 
@@ -420,8 +429,9 @@ export async function glob(
       resultsSet.add(fullPath);
       let isDir = false, isSymlink = false;
       try {
-        const s = await stat(asyncRequest, fullPath);
+        const s = await lstat(asyncRequest, fullPath);
         isDir = s.isDirectory();
+        isSymlink = s.isSymbolicLink();
       } catch { /* treat as file */ }
       const slash = fullPath.lastIndexOf('/');
       const parent = slash <= 0 ? '/' : fullPath.slice(0, slash);
@@ -453,9 +463,10 @@ export async function glob(
       catch { return }
 
       for (const entry of entries) {
+        if (entry.startsWith('.')) continue;
         const full = joinPath(dir, entry);
-        let isDir: boolean;
-        try { isDir = (await stat(asyncRequest, full)).isDirectory() }
+        let isDir = false;
+        try { isDir = (await lstat(asyncRequest, full)).isDirectory() }
         catch { continue }
 
         if (isDir && !blocked(full, true)) await walk(full, segments, segIdx);
@@ -469,7 +480,9 @@ export async function glob(
     catch { return }
 
     const re = segmentToRegex(seg);
+    const allowDot = patternMatchesDot(seg);
     for (const entry of entries) {
+      if (entry.startsWith('.') && !allowDot) continue;
       if (!re.test(entry)) continue;
       const full = joinPath(dir, entry);
       if (isLast) {

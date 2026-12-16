@@ -554,9 +554,9 @@ export declare class VFSFileSystem {
      * volume actually held — so code checking free space before a large write got an answer
      * unrelated to reality, and never saw a full disk coming.
      */
-    statfsSync(path?: PathLike, options?: StatFsOptions): StatFs | BigIntStatFs;
-    statfs(path: string, callback: (err: Error | null, stats?: StatFs) => void): void;
-    statfs(path: string): Promise<StatFs>;
+    statfsSync(path: PathLike, options?: StatFsOptions): StatFs | BigIntStatFs;
+    statfs(path: PathLike, callback: (err: Error | null, stats?: StatFs) => void): void;
+    statfs(path: PathLike, options?: StatFsOptions, callback?: (err: Error | null, stats?: StatFs | BigIntStatFs) => void): Promise<StatFs | BigIntStatFs> | void;
     watch(filePath: PathLike, options?: WatchOptions | Encoding | WatchListener, listener?: WatchListener): FSWatcher;
     watchFile(filePath: PathLike, optionsOrListener?: WatchFileOptions | WatchFileListener, listener?: WatchFileListener): StatWatcher;
     unwatchFile(filePath: PathLike, listener?: WatchFileListener): void;
@@ -930,7 +930,7 @@ declare class VFSPromises {
     } | string | null): Promise<string | Uint8Array<ArrayBufferLike>>;
     openAsBlob(filePath: string, options?: OpenAsBlobOptions): Promise<Blob>;
     /** Real volume statistics — see the note on `VFSFileSystem.statfsSync`. */
-    statfs(path?: PathLike, options?: StatFsOptions): Promise<StatFs | BigIntStatFs>;
+    statfs(path: PathLike, options?: StatFsOptions): Promise<StatFs | BigIntStatFs>;
     watch(filePath: string, options?: WatchOptions): AsyncIterable<WatchEventType>;
     fstat(fd: number, options?: StatOptions): Promise<Stats | BigIntStats>;
     ftruncate(fd: number, len?: number): Promise<void>;

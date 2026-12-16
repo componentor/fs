@@ -4,7 +4,7 @@ import type {
 } from '../types.js';
 import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { OP, encodeRequest, encodeRequestU32 } from '../protocol/opcodes.js';
-import { statusToError, invalidArgValue, invalidState } from '../errors.js';
+import { statusToError, invalidArgType, invalidArgValue, invalidState, outOfRange } from '../errors.js';
 import { toLength } from './truncate.js';
 import { toWriteData, toWriteDataAsync } from './data-arg.js';
 import { parseFileMode, encodeMode } from './mode.js';
@@ -95,6 +95,40 @@ export function closeSync(
   if (status !== 0) throw statusToError(status, 'close', String(fd));
 }
 
+function validateBufferRange(
+  bufferLen: number,
+  rawOffset: unknown,
+  rawLength: unknown,
+): { offset: number; length: number } {
+  const offset = rawOffset === undefined || rawOffset === null ? 0 : rawOffset;
+  if (typeof offset !== 'number') throw invalidArgType('offset', 'number', offset);
+  if (!Number.isInteger(offset) || offset < 0 || offset > bufferLen) {
+    throw outOfRange('offset', `>= 0 && <= ${bufferLen}`, offset);
+  }
+  const maxLen = bufferLen - offset;
+  const length = rawLength === undefined || rawLength === null ? maxLen : rawLength;
+  if (typeof length !== 'number') throw invalidArgType('length', 'number', length);
+  if (!Number.isInteger(length) || length < 0 || length > maxLen) {
+    throw outOfRange('length', `>= 0 && <= ${maxLen}`, length);
+  }
+  return { offset, length };
+}
+
+function validateReadWritePosition(rawPos: unknown): number | null {
+  if (rawPos === undefined || rawPos === null) return null;
+  if (typeof rawPos === 'bigint') {
+    if (rawPos < -1n || rawPos > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw outOfRange('position', `>= -1 && <= ${Number.MAX_SAFE_INTEGER}`, rawPos);
+    }
+    return rawPos === -1n ? null : Number(rawPos);
+  }
+  if (typeof rawPos !== 'number') throw invalidArgType('position', 'number or bigint', rawPos);
+  if (!Number.isInteger(rawPos) || rawPos < -1 || !Number.isSafeInteger(rawPos)) {
+    throw outOfRange('position', `>= -1 && <= ${Number.MAX_SAFE_INTEGER}`, rawPos);
+  }
+  return rawPos === -1 ? null : rawPos;
+}
+
 export function readSync(
   syncRequest: SyncRequestFn,
   fd: number,
@@ -104,29 +138,30 @@ export function readSync(
   position?: number | null
 ): number {
   let buffer: Uint8Array;
-  let off: number, len: number, pos: number | null;
+  let rawOff: unknown, rawLen: unknown, rawPos: unknown;
 
   if (bufferOrOptions instanceof Uint8Array) {
     buffer = bufferOrOptions;
     if (offsetOrOptions != null && typeof offsetOrOptions === 'object') {
-      // readSync(fd, buffer, { offset?, length?, position? })
-      off = offsetOrOptions.offset ?? 0;
-      len = offsetOrOptions.length ?? buffer.byteLength;
-      pos = offsetOrOptions.position ?? null;
+      rawOff = offsetOrOptions.offset;
+      rawLen = offsetOrOptions.length;
+      rawPos = offsetOrOptions.position;
     } else {
-      // readSync(fd, buffer, offset?, length?, position?)
-      off = offsetOrOptions ?? 0;
-      len = length ?? buffer.byteLength;
-      pos = position ?? null;
+      rawOff = offsetOrOptions;
+      rawLen = length;
+      rawPos = position;
     }
   } else {
-    // readSync(fd, { buffer, offset?, length?, position? })
     buffer = bufferOrOptions.buffer;
-    off = bufferOrOptions.offset ?? 0;
-    len = bufferOrOptions.length ?? buffer.byteLength;
-    pos = bufferOrOptions.position ?? null;
+    rawOff = bufferOrOptions.offset;
+    rawLen = bufferOrOptions.length;
+    rawPos = bufferOrOptions.position;
   }
 
+  const { offset: off, length: len } = validateBufferRange(buffer.byteLength, rawOff, rawLen);
+  const pos = validateReadWritePosition(rawPos);
+
+  if (len === 0) return 0;
   const buf = encodeRequest(OP.FREAD, '', 0, encodeFreadPayload(fd, len, pos));
   const { status, data } = syncRequest(buf);
   if (status !== 0) throw statusToError(status, 'read', String(fd));
@@ -151,19 +186,24 @@ export function writeSyncFd(
   if (typeof bufferOrString === 'string') {
     // writeSync(fd, string, position?, encoding?)
     writeData = encoder.encode(bufferOrString);
-    pos = (offsetOrPositionOrOptions != null && typeof offsetOrPositionOrOptions === 'number') ? offsetOrPositionOrOptions : null;
-    // lengthOrEncoding is encoding (ignored — always utf-8)
+    pos = writePosition(offsetOrPositionOrOptions);
   } else if (offsetOrPositionOrOptions != null && typeof offsetOrPositionOrOptions === 'object') {
     // writeSync(fd, buffer, { offset?, length?, position? })
-    const offset = offsetOrPositionOrOptions.offset ?? 0;
-    const length = offsetOrPositionOrOptions.length ?? bufferOrString.byteLength;
-    pos = offsetOrPositionOrOptions.position ?? null;
+    const { offset, length } = validateBufferRange(
+      bufferOrString.byteLength,
+      offsetOrPositionOrOptions.offset,
+      offsetOrPositionOrOptions.length,
+    );
+    pos = writePosition(offsetOrPositionOrOptions.position);
     writeData = bufferOrString.subarray(offset, offset + length);
   } else {
     // writeSync(fd, buffer, offset?, length?, position?)
-    const offset = offsetOrPositionOrOptions ?? 0;
-    const length = lengthOrEncoding != null ? lengthOrEncoding as number : bufferOrString.byteLength;
-    pos = position ?? null;
+    const { offset, length } = validateBufferRange(
+      bufferOrString.byteLength,
+      offsetOrPositionOrOptions,
+      lengthOrEncoding,
+    );
+    pos = writePosition(position);
     writeData = bufferOrString.subarray(offset, offset + length);
   }
   const buf = encodeRequest(OP.FWRITE, '', 0, encodeFwritePayload(fd, pos, writeData));

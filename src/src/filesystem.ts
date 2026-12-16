@@ -2033,19 +2033,20 @@ export class VFSFileSystem {
    * volume actually held — so code checking free space before a large write got an answer
    * unrelated to reality, and never saw a full disk coming.
    */
-  statfsSync(path: PathLike = '/', options?: StatFsOptions): StatFs | BigIntStatFs {
+  statfsSync(path: PathLike, options?: StatFsOptions): StatFs | BigIntStatFs {
     return _statfsSync(this._sync, toPathString(path), options);
   }
 
-  statfs(path: string, callback: (err: Error | null, stats?: StatFs) => void): void;
-  statfs(path: string): Promise<StatFs>;
-  statfs(path: string = '/', callback?: (err: Error | null, stats?: StatFs) => void): Promise<StatFs> | void {
-    // Route through the async transport rather than the sync one: the callback form must work
-    // without crossOriginIsolated, where the sync path is unavailable.
-    const promise = _statfs(this._async, path) as Promise<StatFs>;
-    if (callback) {
-      this._validateCb(callback);
-      return this._cb(promise, callback) as void;
+  statfs(path: PathLike, callback: (err: Error | null, stats?: StatFs) => void): void;
+  statfs(path: PathLike, options?: StatFsOptions, callback?: (err: Error | null, stats?: StatFs | BigIntStatFs) => void): Promise<StatFs | BigIntStatFs> | void;
+  statfs(path: PathLike, optionsOrCallback?: any, callback?: any): Promise<StatFs | BigIntStatFs> | void {
+    const cb = typeof optionsOrCallback === 'function' ? optionsOrCallback : callback;
+    const opts = typeof optionsOrCallback === 'function' ? undefined : optionsOrCallback;
+    this._validateCb(cb);
+    const p = toPathString(path);
+    const promise = _statfs(this._async, p, opts);
+    if (cb) {
+      return this._cb(promise, cb) as void;
     }
     return promise;
   }
@@ -3322,7 +3323,7 @@ class VFSPromises {
   }
 
   /** Real volume statistics — see the note on `VFSFileSystem.statfsSync`. */
-  async statfs(path: PathLike = '/', options?: StatFsOptions): Promise<StatFs | BigIntStatFs> {
+  async statfs(path: PathLike, options?: StatFsOptions): Promise<StatFs | BigIntStatFs> {
     return _statfs(this._async, toPathString(path), options);
   }
 

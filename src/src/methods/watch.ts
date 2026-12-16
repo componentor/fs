@@ -1,7 +1,8 @@
 import type { WatchOptions, WatchEventType, FSWatcher, StatWatcher, WatchListener, WatchFileListener, WatchFileOptions, Stats } from '../types.js';
 import type { SyncRequestFn, AsyncRequestFn } from './context.js';
 import { statSync } from './stat.js';
-import { createError } from '../errors.js';
+import { createError, invalidArgType } from '../errors.js';
+import { assertEncoding } from '../encoding.js';
 import { SimpleEventEmitter } from '../node-streams.js';
 import { Stats as StatsClass } from '../stats-classes.js';
 import * as path from '../path.js';
@@ -240,13 +241,23 @@ export function watch(
   // successfully, reported no error, and never fired. Three-argument calls worked, which is why
   // it went unnoticed.
   const listenerInOptions = typeof options === 'function';
+  if (!listenerInOptions && options !== undefined && options !== null && typeof options !== 'string' && typeof options !== 'object') {
+    throw invalidArgType('options', 'string or Object', options);
+  }
   const cb: WatchListener | undefined = listenerInOptions ? options as WatchListener : listener;
   const opts: WatchOptions = typeof options === 'string'
     ? { encoding: options as any }
     : (listenerInOptions || options == null ? {} : options as WatchOptions);
-  const absPath = path.resolve(filePath);
+  const rawEnc = (opts as { encoding?: unknown }).encoding;
+  if (rawEnc !== undefined && rawEnc !== null && rawEnc !== 'buffer') {
+    assertEncoding(rawEnc);
+  }
   const signal = opts.signal;
-  const asBuffer = (opts as { encoding?: string }).encoding === 'buffer';
+  if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.addEventListener !== 'function')) {
+    throw invalidArgType('options.signal', 'AbortSignal', signal);
+  }
+  const absPath = path.resolve(filePath);
+  const asBuffer = rawEnc === 'buffer';
 
   // Node throws ENOENT here rather than handing back a watcher that can never fire — inotify and
   // FSEvents both need something to watch. Registering silently is worse than it sounds: the
