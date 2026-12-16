@@ -143,6 +143,12 @@ export class VFSEngine {
   // File descriptor table
   private fdTable = new Map<number, FdEntry>();
   private nextFd = 3; // 0=stdin, 1=stdout, 2=stderr reserved
+  /**
+   * Inodes whose last name is gone while a descriptor still has them open. As on any unix they go on
+   * working through it: the slot and the blocks stay taken, in memory only, until it is closed. On
+   * disk they are free at once, so a tab that goes away first leaves nothing behind.
+   */
+  private orphans = new Set<number>();
 
   /**
    * Whether an fd's open flags permit reading / writing.
@@ -719,6 +725,7 @@ export class VFSEngine {
     this.linkInodes.clear();
     this.linkPathsByTarget.clear();
     this.dirTimesDirty.clear();
+    this.orphans.clear();
     this.allocCursor = 0;
     this.freeInodeHint = 0;
 
@@ -903,6 +910,7 @@ export class VFSEngine {
 
   /** `movedFrom`: the old path of a directory whose contents have yet to follow it. */
   private writeInode(idx: number, inode: Inode, movedFrom?: PathRef): void {
+    if (this.orphans.has(idx)) return; // no longer on disk
     // Maintain inode cache
     if (inode.type === INODE_TYPE.FREE) {
       this.inodeCache.delete(idx);
@@ -1468,6 +1476,7 @@ export class VFSEngine {
    * stamped `nlink: 2` on two inodes that were never related.
    */
   private nameCount(idx: number): number {
+    if (this.orphans.has(idx)) return 0;
     return 1 + (this.linkPathsByTarget.get(idx)?.size ?? 0);
   }
 
@@ -1541,10 +1550,17 @@ export class VFSEngine {
       return;
     }
 
-    // Last name — the data and the inode go with it.
+    // Last name — the data and the inode go with it, once nobody has them open.
     inode.nlink = 0;
-    this.releaseInode(idx, inode);
-    this.freeBlockRange(inode.firstBlock, inode.blockCount);
+    if (this.isOpen(idx)) {
+      const open = { ...inode };
+      this.writeInode(idx, { ...inode, type: INODE_TYPE.FREE });
+      this.inodeCache.set(idx, open);
+      this.orphans.add(idx);
+    } else {
+      this.releaseInode(idx, inode);
+      this.freeBlockRange(inode.firstBlock, inode.blockCount);
+    }
     this.deletePathIndex(path);
   }
 
@@ -2279,7 +2295,10 @@ export class VFSEngine {
     path = this.normalizePath(path);
     const idx = this.resolvePathComponents(path, true);
     if (idx === undefined) return { status: this.resolveFailureStatus() };
+    return this.truncateInode(idx, len);
+  }
 
+  private truncateInode(idx: number, len: number): { status: number } {
     const inode = this.readInode(idx);
     if (inode.type === INODE_TYPE.DIRECTORY) return { status: CODE_TO_STATUS.EISDIR };
 
@@ -2613,9 +2632,27 @@ export class VFSEngine {
 
   // ---- CLOSE ----
   close(fd: number): { status: number } {
-    if (!this.fdTable.has(fd)) return { status: CODE_TO_STATUS.EBADF };
+    const entry = this.fdTable.get(fd);
+    if (!entry) return { status: CODE_TO_STATUS.EBADF };
     this.fdTable.delete(fd);
+    this.dropOrphan(entry.inodeIdx);
     return { status: 0 };
+  }
+
+  private isOpen(idx: number): boolean {
+    for (const entry of this.fdTable.values()) if (entry.inodeIdx === idx) return true;
+    return false;
+  }
+
+  /** Give up an inode without a name when its last descriptor is closed. */
+  private dropOrphan(idx: number): void {
+    if (!this.orphans.has(idx) || this.isOpen(idx)) return;
+    const { firstBlock, blockCount } = this.readInode(idx);
+    this.orphans.delete(idx);
+    this.inodeCache.delete(idx);
+    this.nameParent[idx] = 0;
+    if (idx < this.freeInodeHint) this.freeInodeHint = idx;
+    this.freeBlockRange(firstBlock, blockCount);
   }
 
   // ---- FREAD ----
@@ -2702,9 +2739,7 @@ export class VFSEngine {
     // read-only descriptor is a bad *argument*, not a bad descriptor. Verified against node:fs.
     if (!VFSEngine.isWritable(entry.flags)) return { status: CODE_TO_STATUS.EINVAL };
 
-    const inode = this.readInode(entry.inodeIdx);
-    const path = this.readPath(inode.pathOffset, inode.pathLength);
-    return this.truncate(path, len);
+    return this.truncateInode(entry.inodeIdx, len);
   }
 
   // ---- FSYNC ----
@@ -3193,9 +3228,7 @@ export class VFSEngine {
   /** Clean up all fds owned by a tab */
   cleanupTab(tabId: string): void {
     for (const [fd, entry] of this.fdTable) {
-      if (entry.tabId === tabId) {
-        this.fdTable.delete(fd);
-      }
+      if (entry.tabId === tabId) this.close(fd);
     }
   }
 
@@ -3211,7 +3244,7 @@ export class VFSEngine {
   /** Get file path for a file descriptor (used by OPFS sync for FD-based ops) */
   getPathForFd(fd: number): string | null {
     const entry = this.fdTable.get(fd);
-    if (!entry) return null;
+    if (!entry || this.orphans.has(entry.inodeIdx)) return null;
     const inode = this.readInode(entry.inodeIdx);
     return this.readPath(inode.pathOffset, inode.pathLength);
   }
