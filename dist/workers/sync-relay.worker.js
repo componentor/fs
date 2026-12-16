@@ -1,6 +1,10 @@
 // src/vfs/layout.ts
 var VFS_MAGIC = 1447449377;
 var VFS_VERSION = 1;
+var VOLUME_FILE = ".vfs.bin";
+var VOLUME_TMP_FILE = ".vfs.bin.tmp";
+var VFS_VERSION_GROWING_INODES = 257;
+var VFS_VERSION_GROWING_PATHS = 258;
 var DEFAULT_BLOCK_SIZE = 4096;
 var DEFAULT_INODE_COUNT = 1e5;
 var INODE_SIZE = 64;
@@ -37,7 +41,15 @@ var INODE = {
   TYPE: 0,
   // uint8 - 0=free, 1=file, 2=directory, 3=symlink, 4=hard link
   FLAGS: 1,
-  // uint8[3] - reserved
+  // uint8 - 0, or INODE_FLAG_LEFT_OUT
+  /**
+   * Directories only, and only while a rename is being carried through its contents: the length of
+   * the path the directory had. The path itself is still in the path table, at FIRST_BLOCK (a
+   * directory owns no blocks; BLOCK_COUNT stays 0, so nothing can take the field for a block run).
+   * 0 = no rename pending. See VFSEngine.completeDirectoryMove.
+   */
+  MOVED_FROM_LENGTH: 2,
+  // uint16
   PATH_OFFSET: 4,
   // uint32 - byte offset into path table
   PATH_LENGTH: 8,
@@ -59,6 +71,8 @@ var INODE = {
    */
   LINK_TARGET: 24,
   // uint32 - HARDLINK only: index of the target inode
+  MOVED_FROM: 24,
+  // uint32 - DIRECTORY with MOVED_FROM_LENGTH only: offset of its old path
   BLOCK_COUNT: 28,
   // uint32 - number of contiguous data blocks
   MTIME: 32,
@@ -72,6 +86,7 @@ var INODE = {
   GID: 60
   // uint32 - group
 };
+var INODE_FLAG_LEFT_OUT = 1;
 var INODE_TYPE = {
   FREE: 0,
   FILE: 1,
@@ -134,6 +149,276 @@ function crc32(bytes, start = 0, end = bytes.byteLength) {
   return (crc ^ 4294967295) >>> 0;
 }
 
+// src/vfs/reconcile.ts
+function setBits(bitmap, start, count) {
+  let fresh = 0;
+  for (let i = start; i < start + count; i++) {
+    const bit = 1 << (i & 7);
+    if (!(bitmap[i >>> 3] & bit)) {
+      bitmap[i >>> 3] |= bit;
+      fresh++;
+    }
+  }
+  return fresh;
+}
+function clearBits(bitmap, start, count) {
+  let freed = 0;
+  for (let i = start; i < start + count; i++) {
+    const bit = 1 << (i & 7);
+    if (bitmap[i >>> 3] & bit) {
+      bitmap[i >>> 3] &= ~bit;
+      freed++;
+    }
+  }
+  return freed;
+}
+function pathTableExtent(table, inodeCount, pathTableSize) {
+  let extent = 0;
+  for (let off = 0; off < inodeCount * INODE_SIZE; off += INODE_SIZE) {
+    if (table.getUint8(off + INODE.TYPE) === INODE_TYPE.FREE) continue;
+    const end = table.getUint32(off + INODE.PATH_OFFSET, true) + table.getUint16(off + INODE.PATH_LENGTH, true);
+    if (end > extent && end <= pathTableSize) extent = end;
+  }
+  return extent;
+}
+function reconcile(table, paths, geometry) {
+  const view = new DataView(table.buffer, table.byteOffset, table.byteLength);
+  const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const names = /* @__PURE__ */ new Map();
+  const changed = [];
+  const moves = [];
+  const repairs = [];
+  const replaced = [];
+  const nameless = /* @__PURE__ */ new Set();
+  const links = [];
+  const setAside = /* @__PURE__ */ new Set();
+  let { totalBlocks } = geometry;
+  const at = (slot) => slot * INODE_SIZE;
+  const typeOf = (slot) => view.getUint8(at(slot) + INODE.TYPE);
+  const pathOffset = (slot) => view.getUint32(at(slot) + INODE.PATH_OFFSET, true);
+  const target = (slot) => view.getUint32(at(slot) + INODE.LINK_TARGET, true);
+  const firstBlock = (slot) => view.getUint32(at(slot) + INODE.FIRST_BLOCK, true);
+  const blockCount = (slot) => view.getUint32(at(slot) + INODE.BLOCK_COUNT, true);
+  const holdsData = (slot) => typeOf(slot) === INODE_TYPE.FILE || typeOf(slot) === INODE_TYPE.SYMLINK;
+  const pathAt = (offset, length) => {
+    if (length === 0 || offset + length > paths.length) return null;
+    try {
+      const path = strict.decode(paths.subarray(offset, offset + length));
+      return path.charCodeAt(0) === 47 && !path.includes("\0") ? path : null;
+    } catch {
+      return null;
+    }
+  };
+  const free = (slot) => {
+    view.setUint8(at(slot) + INODE.TYPE, INODE_TYPE.FREE);
+    changed.push(slot);
+  };
+  const leaveOut = (slot, why) => {
+    setAside.add(slot);
+    view.setUint8(at(slot) + INODE.FLAGS, INODE_FLAG_LEFT_OUT);
+    changed.push(slot);
+    repairs.push(`inode ${slot} left out (${why}); the rest of the volume is unaffected`);
+  };
+  for (let slot = 0; slot < table.length / INODE_SIZE; slot++) {
+    const type = typeOf(slot);
+    if (type === INODE_TYPE.FREE) continue;
+    if (view.getUint8(at(slot) + INODE.FLAGS) === INODE_FLAG_LEFT_OUT) {
+      setAside.add(slot);
+      continue;
+    }
+    if (type > INODE_TYPE.HARDLINK) {
+      leaveOut(slot, `unknown type ${type}`);
+      continue;
+    }
+    if (holdsData(slot)) {
+      const count = blockCount(slot);
+      if (count > 0 && firstBlock(slot) + count > geometry.blocksInFile) {
+        leaveOut(slot, `its blocks ${firstBlock(slot)}+${count} are past the end of the file`);
+        continue;
+      }
+      const size = view.getFloat64(at(slot) + INODE.SIZE, true);
+      if (!(size >= 0 && size <= count * geometry.blockSize)) {
+        leaveOut(slot, `size ${size} in ${count} block(s)`);
+        continue;
+      }
+    }
+    const length = view.getUint16(at(slot) + INODE.PATH_LENGTH, true);
+    const path = pathAt(pathOffset(slot), length);
+    if (path === null) {
+      if (holdsData(slot)) nameless.add(slot);
+      else leaveOut(slot, "its name cannot be read");
+      continue;
+    }
+    if (pathOffset(slot) + length > geometry.pathTableUsed) {
+      repairs.push(`"${path}" was complete but not counted yet`);
+    }
+    if (type === INODE_TYPE.HARDLINK) links.push(slot);
+    const other = names.get(path);
+    if (other === void 0) {
+      names.set(path, slot);
+      continue;
+    }
+    const newer = pathOffset(slot) > pathOffset(other) || pathOffset(slot) === pathOffset(other) && typeOf(other) === INODE_TYPE.HARDLINK ? slot : other;
+    names.set(path, newer);
+    replaced.push(newer === slot ? other : slot);
+    repairs.push(`"${path}": the entry it replaced was still there`);
+  }
+  const dropped = new Set(replaced);
+  const linksTo = /* @__PURE__ */ new Map();
+  for (const link of links) {
+    if (dropped.has(link)) continue;
+    const to = target(link);
+    const known = linksTo.get(to);
+    if (known) known.push(link);
+    else linksTo.set(to, [link]);
+  }
+  const adoptLinkName = (slot) => {
+    const link = linksTo.get(slot)?.shift();
+    if (link === void 0) return false;
+    const path = pathAt(pathOffset(link), view.getUint16(at(link) + INODE.PATH_LENGTH, true));
+    view.setUint32(at(slot) + INODE.PATH_OFFSET, pathOffset(link), true);
+    view.setUint16(at(slot) + INODE.PATH_LENGTH, view.getUint16(at(link) + INODE.PATH_LENGTH, true), true);
+    changed.push(slot);
+    free(link);
+    names.set(path, slot);
+    return true;
+  };
+  for (const slot of replaced) {
+    if (typeOf(slot) === INODE_TYPE.HARDLINK || !adoptLinkName(slot)) free(slot);
+  }
+  for (const slot of nameless) {
+    if (adoptLinkName(slot)) repairs.push(`inode ${slot} had lost its name and goes by that of its hard link`);
+    else leaveOut(slot, "its name cannot be read");
+  }
+  for (const [to, entries] of linksTo) {
+    if (entries.length === 0) continue;
+    if (at(to) < table.length && holdsData(to) && !setAside.has(to)) continue;
+    for (const link of entries) {
+      for (const [path, slot] of names) if (slot === link) {
+        names.delete(path);
+        break;
+      }
+      leaveOut(link, `a hard link to inode ${to}, which is not there`);
+    }
+  }
+  for (const [path, slot] of names) {
+    const length = view.getUint16(at(slot) + INODE.MOVED_FROM_LENGTH, true);
+    if (typeOf(slot) !== INODE_TYPE.DIRECTORY || length === 0) continue;
+    const from = pathAt(view.getUint32(at(slot) + INODE.MOVED_FROM, true), length);
+    if (from === null) continue;
+    moves.push({ slot, from, to: path });
+    repairs.push(`the rename of "${from}" to "${path}" was carried through`);
+  }
+  if (totalBlocks > geometry.blocksInFile) {
+    repairs.push(`the superblock counts ${totalBlocks} blocks and the file has ${geometry.blocksInFile}`);
+    totalBlocks = geometry.blocksInFile;
+  }
+  const inUse = [...new Set(names.values())].filter(holdsData);
+  const reserved = [...setAside].filter((slot) => typeOf(slot) !== INODE_TYPE.DIRECTORY && typeOf(slot) !== INODE_TYPE.HARDLINK && firstBlock(slot) + blockCount(slot) <= geometry.blocksInFile);
+  for (const slot of [...inUse, ...reserved]) totalBlocks = Math.max(totalBlocks, firstBlock(slot) + blockCount(slot));
+  const bitmap = new Uint8Array(Math.ceil(totalBlocks / 8));
+  const sharing = [];
+  let usedBlocks = 0;
+  for (const slot of inUse) {
+    const fresh = setBits(bitmap, firstBlock(slot), blockCount(slot));
+    if (fresh < blockCount(slot)) sharing.push(slot);
+    usedBlocks += fresh;
+  }
+  for (const slot of reserved) usedBlocks += setBits(bitmap, firstBlock(slot), blockCount(slot));
+  return { names, changed, moves, sharing, totalBlocks, bitmap, usedBlocks, repairs };
+}
+
+// src/vfs/table-growth.ts
+var COPY_CHUNK = 4 * 1024 * 1024;
+var MAX_STEPS = 32;
+function worthwhileGrowth(wanted, moving) {
+  return Math.max(wanted, Math.ceil(moving / MAX_STEPS));
+}
+function seal(sb, view) {
+  view.setUint32(SUPERBLOCK.CRC32, crc32(sb, 0, SUPERBLOCK.CRC32), true);
+}
+function copyWithin(handle, from, to, length) {
+  const scratch = new Uint8Array(Math.min(COPY_CHUNK, length));
+  for (let done = 0; done < length; ) {
+    const n = Math.min(scratch.length, length - done);
+    const piece = n < scratch.length ? scratch.subarray(0, n) : scratch;
+    handle.read(piece, { at: from + done });
+    handle.write(piece, { at: to + done });
+    done += n;
+  }
+}
+function growTable(handle, table, growth) {
+  const sb = new Uint8Array(SUPERBLOCK.SIZE);
+  handle.read(sb, { at: 0 });
+  const view = new DataView(sb.buffer);
+  const { from, end } = movingPart(view, table);
+  if (handle.getSize() < end + growth) {
+    handle.truncate(end + growth);
+    handle.flush();
+  }
+  view.setUint32(SUPERBLOCK.VERSION, table === "inodes" ? VFS_VERSION_GROWING_INODES : VFS_VERSION_GROWING_PATHS, true);
+  view.setFloat64(SUPERBLOCK.INODE_OFFSET, growth, true);
+  view.setFloat64(SUPERBLOCK.PATH_OFFSET, end - from, true);
+  seal(sb, view);
+  handle.write(sb, { at: 0 });
+  carryOn(handle, sb, view, table);
+}
+function finishTableGrowth(handle) {
+  const sb = new Uint8Array(SUPERBLOCK.SIZE);
+  if (handle.read(sb, { at: 0 }) < SUPERBLOCK.SIZE) return false;
+  const view = new DataView(sb.buffer);
+  const version = view.getUint32(SUPERBLOCK.VERSION, true);
+  if (version !== VFS_VERSION_GROWING_INODES && version !== VFS_VERSION_GROWING_PATHS) return false;
+  if (crc32(sb, 0, SUPERBLOCK.CRC32) !== view.getUint32(SUPERBLOCK.CRC32, true)) return false;
+  const table = version === VFS_VERSION_GROWING_INODES ? "inodes" : "paths";
+  const { from, end } = movingPart(view, table);
+  const growth = view.getFloat64(SUPERBLOCK.INODE_OFFSET, true);
+  const remaining = view.getFloat64(SUPERBLOCK.PATH_OFFSET, true);
+  if (!(growth > 0) || !(remaining >= 0 && remaining <= end - from) || handle.getSize() < end + growth) {
+    throw new Error(`Corrupt VFS: unusable record of a growing ${table} table (growth=${growth}, remaining=${remaining})`);
+  }
+  carryOn(handle, sb, view, table);
+  return true;
+}
+function movingPart(view, table) {
+  const from = table === "inodes" ? SUPERBLOCK.SIZE + view.getUint32(SUPERBLOCK.INODE_COUNT, true) * INODE_SIZE : view.getFloat64(SUPERBLOCK.BITMAP_OFFSET, true);
+  const end = view.getFloat64(SUPERBLOCK.DATA_OFFSET, true) + view.getUint32(SUPERBLOCK.TOTAL_BLOCKS, true) * view.getUint32(SUPERBLOCK.BLOCK_SIZE, true);
+  return { from, end };
+}
+function carryOn(handle, sb, view, table) {
+  const { from } = movingPart(view, table);
+  const growth = view.getFloat64(SUPERBLOCK.INODE_OFFSET, true);
+  let remaining = view.getFloat64(SUPERBLOCK.PATH_OFFSET, true);
+  while (remaining > 0) {
+    const step = Math.min(growth, remaining);
+    remaining -= step;
+    copyWithin(handle, from + remaining, from + remaining + growth, step);
+    handle.flush();
+    view.setFloat64(SUPERBLOCK.PATH_OFFSET, remaining, true);
+    seal(sb, view);
+    handle.write(sb, { at: 0 });
+    handle.flush();
+  }
+  let inodeCount = view.getUint32(SUPERBLOCK.INODE_COUNT, true);
+  if (table === "inodes") {
+    const zeros = new Uint8Array(Math.min(COPY_CHUNK, growth));
+    for (let done = 0; done < growth; done += zeros.length) {
+      handle.write(zeros.subarray(0, Math.min(zeros.length, growth - done)), { at: from + done });
+    }
+    handle.flush();
+    inodeCount += growth / INODE_SIZE;
+  }
+  view.setUint32(SUPERBLOCK.VERSION, VFS_VERSION, true);
+  view.setUint32(SUPERBLOCK.INODE_COUNT, inodeCount, true);
+  view.setFloat64(SUPERBLOCK.INODE_OFFSET, SUPERBLOCK.SIZE, true);
+  view.setFloat64(SUPERBLOCK.PATH_OFFSET, SUPERBLOCK.SIZE + inodeCount * INODE_SIZE, true);
+  view.setFloat64(SUPERBLOCK.BITMAP_OFFSET, view.getFloat64(SUPERBLOCK.BITMAP_OFFSET, true) + growth, true);
+  view.setFloat64(SUPERBLOCK.DATA_OFFSET, view.getFloat64(SUPERBLOCK.DATA_OFFSET, true) + growth, true);
+  seal(sb, view);
+  handle.write(sb, { at: 0 });
+  handle.flush();
+}
+
 // src/errors.ts
 var CODE_TO_STATUS = {
   OK: 0,
@@ -163,6 +448,25 @@ function samePrefix(a, b, n) {
 function isUnder(child, parent) {
   return parent === "/" ? child !== "/" : child.startsWith(parent + "/");
 }
+function decodeInode(v, at) {
+  return {
+    type: v.getUint8(at + INODE.TYPE),
+    pathOffset: v.getUint32(at + INODE.PATH_OFFSET, true),
+    pathLength: v.getUint16(at + INODE.PATH_LENGTH, true),
+    nlink: v.getUint16(at + INODE.NLINK, true) || 1,
+    mode: v.getUint32(at + INODE.MODE, true),
+    size: v.getFloat64(at + INODE.SIZE, true),
+    firstBlock: v.getUint32(at + INODE.FIRST_BLOCK, true),
+    blockCount: v.getUint32(at + INODE.BLOCK_COUNT, true),
+    mtime: v.getFloat64(at + INODE.MTIME, true),
+    ctime: v.getFloat64(at + INODE.CTIME, true),
+    atime: v.getFloat64(at + INODE.ATIME, true),
+    uid: v.getUint32(at + INODE.UID, true),
+    gid: v.getUint32(at + INODE.GID, true)
+  };
+}
+var BITMAP_WRITE_SPAN = 4096;
+var REPAIRS_NAMED = 20;
 var VFSEngine = class _VFSEngine {
   handle;
   pathIndex = /* @__PURE__ */ new Map();
@@ -234,7 +538,9 @@ var VFSEngine = class _VFSEngine {
   // lowest dirty byte index
   bitmapDirtyHi = -1;
   // highest dirty byte index (inclusive)
+  /** The layout or PATH_USED changed. A changed free count alone does not need writing at once. */
   superblockDirty = false;
+  freeBlocksOnDisk = 0;
   // Free inode hint — skip O(n) scan
   freeInodeHint = 0;
   // Implicit directory support — tracks all directory prefixes implied by file paths.
@@ -320,6 +626,7 @@ var VFSEngine = class _VFSEngine {
   // 100GB
   init(handle, opts) {
     this.handle = handle;
+    this.formatted = false;
     this.processUid = opts?.uid ?? 0;
     this.processGid = opts?.gid ?? 0;
     this.umask = opts?.umask ?? DEFAULT_UMASK;
@@ -347,7 +654,7 @@ var VFSEngine = class _VFSEngine {
   /** Release the sync access handle (call on fatal error or shutdown) */
   closeHandle() {
     try {
-      if (this.dirTimesDirty.size) this.persistDirTimes();
+      this.writeBack();
     } catch (_) {
     }
     try {
@@ -355,8 +662,11 @@ var VFSEngine = class _VFSEngine {
     } catch (_) {
     }
   }
+  /** Whether init() made a new, empty volume rather than mounting one. */
+  formatted = false;
   /** Format a fresh VFS */
   format() {
+    this.formatted = true;
     const layout = calculateLayout(DEFAULT_INODE_COUNT, DEFAULT_BLOCK_SIZE, INITIAL_DATA_BLOCKS, this.maxBlocks);
     this.linkInodes.clear();
     this.linkPathsByTarget.clear();
@@ -372,23 +682,42 @@ var VFSEngine = class _VFSEngine {
     this.bitmapOffset = layout.bitmapOffset;
     this.dataOffset = layout.dataOffset;
     this.handle.truncate(layout.totalSize);
-    this.writeSuperblock();
-    const zeroBuf = new Uint8Array(layout.inodeTableSize);
-    this.handle.write(zeroBuf, { at: this.inodeTableOffset });
+    this.handle.write(new Uint8Array(layout.inodeTableSize), { at: this.inodeTableOffset });
     this.bitmap = new Uint8Array(layout.bitmapSize);
     this.handle.write(this.bitmap, { at: this.bitmapOffset });
-    this.createInode("/", INODE_TYPE.DIRECTORY, DEFAULT_DIR_MODE, 0);
+    this.publishInode(this.prepareInode("/", INODE_TYPE.DIRECTORY, DEFAULT_DIR_MODE, 0));
     this.writeSuperblock();
     this.handle.flush();
   }
+  /**
+   * Whether a format was cut short: there is no superblock, and no inode but perhaps the root.
+   *
+   * Checked by the tables rather than taken from the missing superblock alone, which a damaged
+   * volume full of files could lack as well.
+   */
+  isUnfinishedFormat(fileSize) {
+    const v = this.superblockView;
+    const { inodeTableOffset, inodeTableSize, pathTableSize } = calculateLayout();
+    const early = v.getUint32(SUPERBLOCK.MAGIC, true) === VFS_MAGIC && v.getUint32(SUPERBLOCK.INODE_COUNT, true) === DEFAULT_INODE_COUNT && v.getUint32(SUPERBLOCK.PATH_USED, true) === 0;
+    if (!early && this.superblockBuf.some((b) => b !== 0)) return false;
+    const tables = new Uint8Array(Math.max(0, Math.min(inodeTableSize + pathTableSize, fileSize - inodeTableOffset)));
+    this.handle.read(tables, { at: inodeTableOffset });
+    const empty = (from, to) => !tables.subarray(from, to).some((b) => b !== 0);
+    return empty(INODE_SIZE, inodeTableSize) && empty(inodeTableSize + 1, tables.length);
+  }
   /** Mount an existing VFS from disk — validates superblock integrity */
   mount() {
-    const fileSize = this.handle.getSize();
+    let fileSize = this.handle.getSize();
     if (fileSize < SUPERBLOCK.SIZE) {
       throw new Error(`Corrupt VFS: file too small (${fileSize} bytes, need at least ${SUPERBLOCK.SIZE})`);
     }
+    if (finishTableGrowth(this.handle)) fileSize = this.handle.getSize();
     this.handle.read(this.superblockBuf, { at: 0 });
     const v = this.superblockView;
+    if (this.isUnfinishedFormat(fileSize)) {
+      this.format();
+      return;
+    }
     const magic = v.getUint32(SUPERBLOCK.MAGIC, true);
     if (magic !== VFS_MAGIC) {
       throw new Error(`Corrupt VFS: bad magic 0x${magic.toString(16)} (expected 0x${VFS_MAGIC.toString(16)})`);
@@ -459,30 +788,24 @@ var VFSEngine = class _VFSEngine {
     if (pathTableSize > this.maxPathTable) {
       throw new Error(`Corrupt VFS: path table size ${pathTableSize} exceeds maximum ${this.maxPathTable}`);
     }
-    const expectedMinSize = dataOffset + totalBlocks * blockSize;
-    if (expectedMinSize > this.maxVFSSize) {
-      throw new Error(`Corrupt VFS: computed layout size ${expectedMinSize} exceeds maximum ${this.maxVFSSize}`);
+    const expectedSize = dataOffset + totalBlocks * blockSize;
+    if (expectedSize > this.maxVFSSize) {
+      throw new Error(`Corrupt VFS: computed layout size ${expectedSize} exceeds maximum ${this.maxVFSSize}`);
     }
-    if (fileSize < expectedMinSize) {
-      throw new Error(`Corrupt VFS: file size ${fileSize} too small for layout (need ${expectedMinSize})`);
+    if (fileSize < dataOffset) {
+      throw new Error(`Corrupt VFS: file size ${fileSize} too small for layout (the tables alone need ${dataOffset})`);
     }
     this.inodeCount = inodeCount;
     this.blockSize = blockSize;
     this.totalBlocks = totalBlocks;
-    this.freeBlocks = freeBlocks;
+    this.freeBlocks = this.freeBlocksOnDisk = freeBlocks;
     this.inodeTableOffset = inodeTableOffset;
     this.pathTableOffset = pathTableOffset;
     this.dataOffset = dataOffset;
     this.bitmapOffset = bitmapOffset;
     this.pathTableUsed = pathUsed;
     this.pathTableSize = pathTableSize;
-    const bitmapSize = Math.ceil(this.totalBlocks / 8);
-    this.bitmap = new Uint8Array(bitmapSize);
-    this.handle.read(this.bitmap, { at: this.bitmapOffset });
-    this.rebuildIndex();
-    if (!this.pathIndex.has("/")) {
-      throw new Error('Corrupt VFS: root directory "/" not found in inode table');
-    }
+    this.load(fileSize);
   }
   writeSuperblock() {
     const v = this.superblockView;
@@ -499,31 +822,48 @@ var VFSEngine = class _VFSEngine {
     v.setUint32(SUPERBLOCK.PATH_USED, this.pathTableUsed, true);
     v.setUint32(SUPERBLOCK.CRC32, crc32(this.superblockBuf, 0, SUPERBLOCK.CRC32), true);
     this.handle.write(this.superblockBuf, { at: 0 });
+    this.superblockDirty = false;
+    this.freeBlocksOnDisk = this.freeBlocks;
   }
-  /** Flush pending bitmap and superblock writes to disk (one write each) */
   markBitmapDirty(lo, hi) {
+    const span = Math.max(hi, this.bitmapDirtyHi) - Math.min(lo, this.bitmapDirtyLo);
+    if (this.bitmapDirtyHi >= 0 && span >= BITMAP_WRITE_SPAN) this.writeBitmap();
     if (lo < this.bitmapDirtyLo) this.bitmapDirtyLo = lo;
     if (hi > this.bitmapDirtyHi) this.bitmapDirtyHi = hi;
   }
+  /** Write the part of the bitmap that changed since it was last written. */
+  writeBitmap() {
+    if (this.bitmapDirtyHi < 0) return;
+    const lo = this.bitmapDirtyLo;
+    this.handle.write(this.bitmap.subarray(lo, this.bitmapDirtyHi + 1), { at: this.bitmapOffset + lo });
+    this.bitmapDirtyLo = Infinity;
+    this.bitmapDirtyHi = -1;
+  }
+  /**
+   * Make the bitmap and the superblock cover what was allocated. Comes before the inode record that
+   * refers to it: see "Write order" above.
+   */
+  commitAllocations() {
+    this.writeBitmap();
+    if (this.superblockDirty) this.writeSuperblock();
+  }
+  /** End of an operation. Blocks given up may stay pending: a mount finds them by itself. */
   commitPending() {
     if (this.blocksFreedsinceTrim) {
       this.trimTrailingBlocks();
       this.blocksFreedsinceTrim = false;
     }
-    if (this.bitmapDirtyHi >= 0) {
-      const lo = this.bitmapDirtyLo;
-      const hi = this.bitmapDirtyHi;
-      this.handle.write(this.bitmap.subarray(lo, hi + 1), { at: this.bitmapOffset + lo });
-      this.bitmapDirtyLo = Infinity;
-      this.bitmapDirtyHi = -1;
-    }
-    if (this.superblockDirty) {
-      this.writeSuperblock();
-      this.superblockDirty = false;
-    }
+    if (this.superblockDirty) this.commitAllocations();
     if (this.dirTimesDirty.size && this.dirTimesLatest - this.dirTimesPersistedAt >= DIR_TIMES_PERSIST_MS) {
       this.persistDirTimes();
     }
+  }
+  /** Write everything that is only in memory. */
+  writeBack() {
+    if (!this.bitmap) return;
+    this.writeBitmap();
+    if (this.superblockDirty || this.freeBlocks !== this.freeBlocksOnDisk) this.writeSuperblock();
+    if (this.dirTimesDirty.size) this.persistDirTimes();
   }
   /** Find the last used block index (-1 if the data region is empty). */
   findLastUsedBlock() {
@@ -548,15 +888,18 @@ var VFSEngine = class _VFSEngine {
     const lastUsed = this.findLastUsedBlock();
     const newTotal = Math.max(lastUsed + 1 + PREGROW_HEADROOM_BLOCKS, INITIAL_DATA_BLOCKS);
     if (newTotal >= this.totalBlocks) return;
-    this.handle.truncate(this.dataOffset + newTotal * this.blockSize);
     const newBitmapSize = Math.ceil(newTotal / 8);
     this.bitmap = this.bitmap.slice(0, newBitmapSize);
-    const trimmed = this.totalBlocks - newTotal;
-    this.freeBlocks -= trimmed;
+    this.bitmapDirtyHi = Math.min(this.bitmapDirtyHi, newBitmapSize - 1);
+    if (this.bitmapDirtyLo > this.bitmapDirtyHi) {
+      this.bitmapDirtyLo = Infinity;
+      this.bitmapDirtyHi = -1;
+    }
+    this.freeBlocks -= this.totalBlocks - newTotal;
     this.totalBlocks = newTotal;
     this.superblockDirty = true;
-    this.bitmapDirtyLo = 0;
-    this.bitmapDirtyHi = newBitmapSize - 1;
+    this.commitAllocations();
+    this.handle.truncate(this.dataOffset + newTotal * this.blockSize);
   }
   // Throttle for maybePreGrow's tail scan (cheap, but no need to run it
   // thousands of times per second from the dispatch loop's idle phase).
@@ -602,95 +945,123 @@ var VFSEngine = class _VFSEngine {
     this.commitPending();
     return true;
   }
-  /** Rebuild in-memory path→inode index from disk.
-   *  Bulk-reads the entire inode table + path table in 2 I/O calls,
-   *  then parses in memory (avoids 10k+ individual reads). */
-  rebuildIndex() {
-    if (this.dirTimesDirty.size) this.persistDirTimes();
+  /** Read `length` bytes of the volume. A short read is an error: what is missing is not zeros. */
+  readTable(at, length, what) {
+    const buf = new Uint8Array(length);
+    const got = this.handle.read(buf, { at });
+    if (got < length) throw new Error(`Corrupt VFS: ${what} cut short (${got} of ${length} bytes)`);
+    return buf;
+  }
+  /**
+   * Build the in-memory state from the inode table, and put right on disk what an interrupted write
+   * left behind (reconcile.ts). On a volume with nothing to repair this only reads: the inode table
+   * and the path table in one call each, and the bitmap.
+   */
+  load(fileSize) {
     this.pathIndex.clear();
     this.inodeCache.clear();
     this.nameParent = new Int32Array(this.inodeCount);
     this.linkInodes.clear();
     this.linkPathsByTarget.clear();
-    const pendingLinks = [];
-    const inodeTableSize = this.inodeCount * INODE_SIZE;
-    const inodeBuf = new Uint8Array(inodeTableSize);
-    this.handle.read(inodeBuf, { at: this.inodeTableOffset });
-    const inodeView = new DataView(inodeBuf.buffer);
-    const pathBuf = this.pathTableUsed > 0 ? new Uint8Array(this.pathTableUsed) : null;
-    if (pathBuf) {
-      this.handle.read(pathBuf, { at: this.pathTableOffset });
+    this.dirTimesDirty.clear();
+    this.allocCursor = 0;
+    this.freeInodeHint = 0;
+    const table = this.readTable(this.inodeTableOffset, this.inodeCount * INODE_SIZE, "inode table");
+    const view = new DataView(table.buffer);
+    const counted = this.pathTableUsed;
+    this.pathTableUsed = Math.max(counted, pathTableExtent(view, this.inodeCount, this.pathTableSize));
+    const paths = this.readTable(this.pathTableOffset, this.pathTableUsed, "path table");
+    const found = reconcile(table, paths, {
+      blockSize: this.blockSize,
+      totalBlocks: this.totalBlocks,
+      blocksInFile: Math.min(
+        Math.floor((fileSize - this.dataOffset) / this.blockSize),
+        this.bitmapCapacityBlocks(),
+        this.maxBlocks
+      ),
+      pathTableUsed: counted
+    });
+    const { names, repairs } = found;
+    const rootMissing = !names.has("/");
+    if (rootMissing && names.size === 0) {
+      throw new Error('Corrupt VFS: root directory "/" not found in inode table');
     }
-    for (let i = 0; i < this.inodeCount; i++) {
-      const off = i * INODE_SIZE;
-      const type = inodeView.getUint8(off + INODE.TYPE);
-      if (type === INODE_TYPE.FREE) continue;
-      if (type < INODE_TYPE.FILE || type > INODE_TYPE.HARDLINK) {
-        throw new Error(`Corrupt VFS: inode ${i} has invalid type ${type}`);
-      }
-      const pathOffset = inodeView.getUint32(off + INODE.PATH_OFFSET, true);
-      const pathLength = inodeView.getUint16(off + INODE.PATH_LENGTH, true);
-      const size = inodeView.getFloat64(off + INODE.SIZE, true);
-      const firstBlock = inodeView.getUint32(off + INODE.FIRST_BLOCK, true);
-      const blockCount = inodeView.getUint32(off + INODE.BLOCK_COUNT, true);
-      if (pathLength === 0 || pathOffset + pathLength > this.pathTableUsed) {
-        throw new Error(`Corrupt VFS: inode ${i} path out of bounds (offset=${pathOffset}, len=${pathLength}, tableUsed=${this.pathTableUsed})`);
-      }
-      if (type === INODE_TYPE.FILE || type === INODE_TYPE.SYMLINK) {
-        if (size < 0 || !isFinite(size)) {
-          throw new Error(`Corrupt VFS: inode ${i} has invalid size ${size}`);
-        }
-        if (blockCount > 0 && firstBlock + blockCount > this.totalBlocks) {
-          throw new Error(`Corrupt VFS: inode ${i} data blocks out of range (first=${firstBlock}, count=${blockCount}, total=${this.totalBlocks})`);
-        }
-      }
-      const inode = {
-        type,
-        pathOffset,
-        pathLength,
-        nlink: inodeView.getUint16(off + INODE.NLINK, true) || 1,
-        mode: inodeView.getUint32(off + INODE.MODE, true),
-        size,
-        firstBlock,
-        blockCount,
-        mtime: inodeView.getFloat64(off + INODE.MTIME, true),
-        ctime: inodeView.getFloat64(off + INODE.CTIME, true),
-        atime: inodeView.getFloat64(off + INODE.ATIME, true),
-        uid: inodeView.getUint32(off + INODE.UID, true),
-        gid: inodeView.getUint32(off + INODE.GID, true)
-      };
-      this.inodeCache.set(i, inode);
-      let path;
-      if (pathBuf) {
-        path = decoder.decode(pathBuf.subarray(inode.pathOffset, inode.pathOffset + inode.pathLength));
-      } else {
-        path = this.readPath(inode.pathOffset, inode.pathLength);
-      }
-      if (!path.startsWith("/") || path.includes("\0")) {
-        throw new Error(`Corrupt VFS: inode ${i} has invalid path "${path.substring(0, 50)}"`);
-      }
-      if (type === INODE_TYPE.HARDLINK) {
-        pendingLinks.push({ idx: i, path, targetIdx: firstBlock });
+    const cache = (slot) => {
+      const known = this.inodeCache.get(slot);
+      if (known) return known;
+      const inode = decodeInode(view, slot * INODE_SIZE);
+      this.inodeCache.set(slot, inode);
+      return inode;
+    };
+    for (const [path, slot] of names) {
+      const inode = cache(slot);
+      if (inode.type !== INODE_TYPE.HARDLINK) {
+        this.setPathIndex(path, slot);
         continue;
       }
-      this.setPathIndex(path, i);
-    }
-    for (const link of pendingLinks) {
-      const target = this.inodeCache.get(link.targetIdx);
-      if (!target) {
-        throw new Error(`Corrupt VFS: hard link inode ${link.idx} ("${link.path.substring(0, 50)}") targets inode ${link.targetIdx}, which is not in use`);
-      }
-      if (target.type !== INODE_TYPE.FILE && target.type !== INODE_TYPE.SYMLINK) {
-        throw new Error(`Corrupt VFS: hard link inode ${link.idx} targets inode ${link.targetIdx} of type ${target.type}, which cannot be hard-linked`);
-      }
-      if (this.pathIndex.has(link.path)) {
-        throw new Error(`Corrupt VFS: hard link inode ${link.idx} duplicates the path "${link.path.substring(0, 50)}"`);
-      }
-      this.setPathIndex(link.path, link.targetIdx);
-      this.linkInodes.set(link.path, link.idx);
-      this.trackLinkPath(link.targetIdx, link.path);
+      cache(inode.firstBlock);
+      this.setPathIndex(path, inode.firstBlock);
+      this.linkInodes.set(path, slot);
+      this.trackLinkPath(inode.firstBlock, path);
     }
     this.pathIndexGen++;
+    for (const slot of found.changed) {
+      this.handle.write(table.subarray(slot * INODE_SIZE, (slot + 1) * INODE_SIZE), { at: this.inodeTableOffset + slot * INODE_SIZE });
+    }
+    const onDisk = this.readTable(this.bitmapOffset, found.bitmap.length, "block bitmap");
+    let unmarked = 0;
+    this.bitmap = found.bitmap;
+    for (let i = 0; i < onDisk.length; i++) {
+      if (onDisk[i] === this.bitmap[i]) continue;
+      this.markBitmapDirty(i, i);
+      if (this.bitmap[i] & ~onDisk[i]) unmarked++;
+    }
+    if (unmarked) repairs.push("blocks that files hold were marked free");
+    this.superblockDirty ||= this.pathTableUsed !== counted || found.totalBlocks !== this.totalBlocks;
+    this.totalBlocks = found.totalBlocks;
+    this.freeBlocks = found.totalBlocks - found.usedBlocks;
+    this.writeBack();
+    if (rootMissing) {
+      this.createInode("/", INODE_TYPE.DIRECTORY, DEFAULT_DIR_MODE, 0);
+      repairs.push("the root directory was missing");
+    }
+    for (const slot of found.sharing) repairs.push(this.separate(slot));
+    for (const move of found.moves) this.completeDirectoryMove(move.slot, move.from, move.to);
+    this.commitPending();
+    this.writeBack();
+    if (repairs.length) {
+      const more = repairs.length > REPAIRS_NAMED ? `; and ${repairs.length - REPAIRS_NAMED} more` : "";
+      console.warn(`[VFS] volume repaired after an interrupted write: ${repairs.slice(0, REPAIRS_NAMED).join("; ")}${more}`);
+    }
+  }
+  /**
+   * Give an inode its own copy of blocks another inode holds as well. Builds before 4.3.7 could hand
+   * a file's blocks to a second file after a kill. Which of the two wrote them last is not on record,
+   * so both keep what is there now, neither can damage the other further, and both are named.
+   */
+  separate(slot) {
+    const inode = this.readInode(slot);
+    const { firstBlock, blockCount } = inode;
+    const nameOf = (i) => `"${this.readPath(i.pathOffset, i.pathLength)}"`;
+    const others = [];
+    for (const other of new Set(this.pathIndex.values())) {
+      const o = this.readInode(other);
+      if (other !== slot && o.type !== INODE_TYPE.DIRECTORY && o.firstBlock < firstBlock + blockCount && firstBlock < o.firstBlock + o.blockCount) others.push(o);
+    }
+    if (others.length === 0) return `${nameOf(inode)} shared blocks with a file that has its own copy now`;
+    const names = `${nameOf(inode)} and ${others.map(nameOf).join(", ")} held the same blocks, so the contents of one of them are lost`;
+    try {
+      const own = this.allocateBlocks(blockCount);
+      copyWithin(this.handle, this.dataOffset + firstBlock * this.blockSize, this.dataOffset + own * this.blockSize, blockCount * this.blockSize);
+      this.commitAllocations();
+      inode.firstBlock = own;
+      this.writeInode(slot, inode);
+      this.freeBlockRange(firstBlock, blockCount);
+      for (const o of others) this.reserveBlocks(o.firstBlock, o.blockCount);
+      return names;
+    } catch (err) {
+      return `${names}, and they still do (${err.message})`;
+    }
   }
   // ========== Low-level inode I/O ==========
   /** ensureParent's resolved parent for `path`, if that was the last lookup; consumes it. */
@@ -756,28 +1127,13 @@ var VFSEngine = class _VFSEngine {
   readInode(idx) {
     const cached = this.inodeCache.get(idx);
     if (cached) return cached;
-    const offset = this.inodeTableOffset + idx * INODE_SIZE;
-    this.handle.read(this.inodeBuf, { at: offset });
-    const v = this.inodeView;
-    const inode = {
-      type: v.getUint8(INODE.TYPE),
-      pathOffset: v.getUint32(INODE.PATH_OFFSET, true),
-      pathLength: v.getUint16(INODE.PATH_LENGTH, true),
-      nlink: v.getUint16(INODE.NLINK, true) || 1,
-      mode: v.getUint32(INODE.MODE, true),
-      size: v.getFloat64(INODE.SIZE, true),
-      firstBlock: v.getUint32(INODE.FIRST_BLOCK, true),
-      blockCount: v.getUint32(INODE.BLOCK_COUNT, true),
-      mtime: v.getFloat64(INODE.MTIME, true),
-      ctime: v.getFloat64(INODE.CTIME, true),
-      atime: v.getFloat64(INODE.ATIME, true),
-      uid: v.getUint32(INODE.UID, true),
-      gid: v.getUint32(INODE.GID, true)
-    };
+    this.handle.read(this.inodeBuf, { at: this.inodeTableOffset + idx * INODE_SIZE });
+    const inode = decodeInode(this.inodeView, 0);
     this.inodeCache.set(idx, inode);
     return inode;
   }
-  writeInode(idx, inode) {
+  /** `movedFrom`: the old path of a directory whose contents have yet to follow it. */
+  writeInode(idx, inode, movedFrom) {
     if (inode.type === INODE_TYPE.FREE) {
       this.inodeCache.delete(idx);
     } else {
@@ -786,14 +1142,13 @@ var VFSEngine = class _VFSEngine {
     const v = this.inodeView;
     v.setUint8(INODE.TYPE, inode.type);
     v.setUint8(INODE.FLAGS, 0);
-    v.setUint8(INODE.FLAGS + 1, 0);
-    v.setUint8(INODE.FLAGS + 2, 0);
+    v.setUint16(INODE.MOVED_FROM_LENGTH, movedFrom?.length ?? 0, true);
     v.setUint32(INODE.PATH_OFFSET, inode.pathOffset, true);
     v.setUint16(INODE.PATH_LENGTH, inode.pathLength, true);
     v.setUint16(INODE.NLINK, inode.nlink, true);
     v.setUint32(INODE.MODE, inode.mode, true);
     v.setFloat64(INODE.SIZE, inode.size, true);
-    v.setUint32(INODE.FIRST_BLOCK, inode.firstBlock, true);
+    v.setUint32(INODE.FIRST_BLOCK, movedFrom?.offset ?? inode.firstBlock, true);
     v.setUint32(INODE.BLOCK_COUNT, inode.blockCount, true);
     v.setFloat64(INODE.MTIME, inode.mtime, true);
     v.setFloat64(INODE.CTIME, inode.ctime, true);
@@ -820,31 +1175,19 @@ var VFSEngine = class _VFSEngine {
     this.superblockDirty = true;
     return { offset, length: bytes.byteLength };
   }
+  /** Make room in the path table for `needed` bytes in all. */
   growPathTable(needed) {
-    const newSize = Math.max(this.pathTableSize * 2, needed + INITIAL_PATH_TABLE_SIZE);
-    const growth = newSize - this.pathTableSize;
-    const newTotalSize = this.handle.getSize() + growth;
-    this.handle.truncate(newTotalSize);
-    const dataSize = this.totalBlocks * this.blockSize;
-    const CHUNK = 4 * 1024 * 1024;
-    const scratch = new Uint8Array(Math.min(CHUNK, Math.max(dataSize, 1)));
-    let remaining = dataSize;
-    while (remaining > 0) {
-      const chunk = Math.min(remaining, CHUNK);
-      const srcAt = this.dataOffset + (remaining - chunk);
-      const dstAt = this.dataOffset + growth + (remaining - chunk);
-      const slice = chunk < scratch.length ? scratch.subarray(0, chunk) : scratch;
-      this.handle.read(slice, { at: srcAt });
-      this.handle.write(slice, { at: dstAt });
-      remaining -= chunk;
+    const moving = this.dataOffset + this.totalBlocks * this.blockSize - this.bitmapOffset;
+    const wanted = worthwhileGrowth(Math.max(this.pathTableSize, needed + INITIAL_PATH_TABLE_SIZE - this.pathTableSize), moving);
+    const growth = Math.min(wanted, this.maxPathTable - this.pathTableSize);
+    if (this.pathTableSize + growth < needed) {
+      throw new Error(`ENOSPC: path table cannot hold ${needed} bytes (limit ${this.maxPathTable})`);
     }
-    const newBitmapOffset = this.bitmapOffset + growth;
-    const newDataOffset = this.dataOffset + growth;
-    this.handle.write(this.bitmap, { at: newBitmapOffset });
-    this.pathTableSize = newSize;
-    this.bitmapOffset = newBitmapOffset;
-    this.dataOffset = newDataOffset;
-    this.superblockDirty = true;
+    this.writeBack();
+    growTable(this.handle, "paths", growth);
+    this.pathTableSize += growth;
+    this.bitmapOffset += growth;
+    this.dataOffset += growth;
   }
   // ========== Bitmap I/O ==========
   // Write `length` zero bytes at absolute file offset `at` via a small
@@ -882,20 +1225,45 @@ var VFSEngine = class _VFSEngine {
    */
   allocateBlocks(count) {
     if (count === 0) return 0;
-    let start = this.scanForRun(this.allocCursor, this.totalBlocks, count);
-    if (start < 0 && this.allocCursor > 0) {
-      const wrapEnd = Math.min(this.allocCursor + count - 1, this.totalBlocks);
-      start = this.scanForRun(0, wrapEnd, count);
-    }
+    const start = this.findRun(count);
     if (start < 0) return this.growAndAllocate(count);
-    const end = start + count - 1;
-    const bitmap = this.bitmap;
-    for (let j = start; j <= end; j++) bitmap[j >>> 3] |= 1 << (j & 7);
-    this.markBitmapDirty(start >>> 3, end >>> 3);
-    this.freeBlocks -= count;
-    this.superblockDirty = true;
-    this.allocCursor = end + 1 >= this.totalBlocks ? 0 : end + 1;
+    return this.takeRun(start, count);
+  }
+  takeRun(start, count) {
+    this.reserveBlocks(start, count);
+    this.allocCursor = start + count >= this.totalBlocks ? 0 : start + count;
     return start;
+  }
+  reserveBlocks(start, count) {
+    if (count === 0) return;
+    this.freeBlocks -= setBits(this.bitmap, start, count);
+    this.markBitmapDirty(start >>> 3, start + count - 1 >>> 3);
+  }
+  /**
+   * Find blocks for new contents of a file, to be written while the old contents are still whole.
+   *
+   * That takes room for both at once. When there is none the volume is not grown for it (growing
+   * while a synchronous caller waits is what deadlocks WebKit, see PREGROW_HEADROOM_BLOCKS): the
+   * old blocks are then part of what may be used, and an interrupted write can leave the file with
+   * some of its new bytes, as a write in place does on any filesystem.
+   */
+  allocateForReplacement(inode, count) {
+    if (count === 0) return 0;
+    let start = this.findRun(count);
+    if (start < 0 && inode.blockCount > 0) {
+      const { firstBlock, blockCount } = inode;
+      if (count <= blockCount) return firstBlock;
+      clearBits(this.bitmap, firstBlock, blockCount);
+      start = this.findRun(count);
+      setBits(this.bitmap, firstBlock, blockCount);
+    }
+    return start < 0 ? this.growAndAllocate(count) : this.takeRun(start, count);
+  }
+  /** Start of a free run of `count` blocks, searched from the cursor round, or -1. */
+  findRun(count) {
+    const start = this.scanForRun(this.allocCursor, this.totalBlocks, count);
+    if (start >= 0 || this.allocCursor === 0) return start;
+    return this.scanForRun(0, Math.min(this.allocCursor + count - 1, this.totalBlocks), count);
   }
   /**
    * First index in [from, to) starting a run of `count` free blocks, or -1.
@@ -947,32 +1315,47 @@ var VFSEngine = class _VFSEngine {
     this.bitmap = newBitmap;
     this.totalBlocks = newTotal;
     this.freeBlocks += addedBlocks;
-    const start = oldTotal;
-    for (let j = start; j < start + count; j++) {
-      const bj = j >>> 3;
-      const bi = j & 7;
-      this.bitmap[bj] |= 1 << bi;
-    }
-    this.markBitmapDirty(start >>> 3, start + count - 1 >>> 3);
-    this.freeBlocks -= count;
     this.superblockDirty = true;
-    return start;
+    this.reserveBlocks(oldTotal, count);
+    return oldTotal;
   }
   blocksFreedsinceTrim = false;
+  /** Give blocks up. Only once the inode that held them has been written without them. */
   freeBlockRange(start, count) {
     if (count === 0) return;
-    const bitmap = this.bitmap;
-    for (let i = start; i < start + count; i++) {
-      const byteIdx = i >>> 3;
-      const bitIdx = i & 7;
-      bitmap[byteIdx] &= ~(1 << bitIdx);
-    }
+    this.freeBlocks += clearBits(this.bitmap, start, count);
     this.markBitmapDirty(start >>> 3, start + count - 1 >>> 3);
-    this.freeBlocks += count;
-    this.superblockDirty = true;
     this.blocksFreedsinceTrim = true;
   }
-  // updateSuperblockFreeBlocks is no longer needed — superblock writes are coalesced via commitPending()
+  /**
+   * Point a file at `count` blocks from `first`, holding `size` bytes that are already written, and
+   * give up the blocks it had and does not keep. The one way a file's contents move or change length.
+   */
+  setContents(idx, inode, first, count, size) {
+    const { firstBlock: oldFirst, blockCount: oldCount } = inode;
+    if (first !== oldFirst || count > oldCount) this.commitAllocations();
+    inode.firstBlock = count === 0 ? 0 : first;
+    inode.blockCount = count;
+    inode.size = size;
+    inode.mtime = inode.ctime = Date.now();
+    this.writeInode(idx, inode);
+    const oldEnd = oldFirst + oldCount;
+    if (count === 0 || first >= oldEnd || first + count <= oldFirst) {
+      this.freeBlockRange(oldFirst, oldCount);
+    } else {
+      this.freeBlockRange(oldFirst, Math.max(0, first - oldFirst));
+      this.freeBlockRange(first + count, Math.max(0, oldEnd - (first + count)));
+    }
+  }
+  /** Move a file's bytes to a run of `count` free blocks, for the caller to add to; returns its start. */
+  copyToLargerRun(inode, count) {
+    const first = this.allocateBlocks(count);
+    copyWithin(this.handle, this.blockAt(inode.firstBlock), this.blockAt(first), inode.size);
+    return first;
+  }
+  blockAt(block) {
+    return this.dataOffset + block * this.blockSize;
+  }
   // ========== Inode allocation ==========
   findFreeInode() {
     for (let i = this.freeInodeHint; i < this.inodeCount; i++) {
@@ -991,34 +1374,13 @@ var VFSEngine = class _VFSEngine {
   }
   growInodeTable() {
     const oldCount = this.inodeCount;
-    const newCount = oldCount * 2;
+    const moving = this.dataOffset + this.totalBlocks * this.blockSize - this.pathTableOffset;
+    const wanted = Math.ceil(worthwhileGrowth(oldCount * INODE_SIZE, moving) / INODE_SIZE);
+    const newCount = Math.min(oldCount + wanted, this.maxInodes);
+    if (newCount <= oldCount) throw new Error(`ENOSPC: no free inode (limit ${this.maxInodes})`);
     const growth = (newCount - oldCount) * INODE_SIZE;
-    const afterInodeOffset = this.inodeTableOffset + oldCount * INODE_SIZE;
-    const totalSize = this.handle.getSize();
-    const afterSize = totalSize - afterInodeOffset;
-    this.handle.truncate(totalSize + growth);
-    const SHIFT_CHUNK = 8 * 1024 * 1024;
-    if (afterSize > 0) {
-      const buf = new Uint8Array(Math.min(SHIFT_CHUNK, afterSize));
-      let remaining = afterSize;
-      while (remaining > 0) {
-        const n = Math.min(SHIFT_CHUNK, remaining);
-        const srcAt = afterInodeOffset + remaining - n;
-        const view = n === buf.length ? buf : buf.subarray(0, n);
-        this.handle.read(view, { at: srcAt });
-        this.handle.write(view, { at: srcAt + growth });
-        remaining -= n;
-      }
-    }
-    const zChunk = new Uint8Array(Math.min(SHIFT_CHUNK, growth));
-    let zRemaining = growth;
-    let zOffset = afterInodeOffset;
-    while (zRemaining > 0) {
-      const n = Math.min(SHIFT_CHUNK, zRemaining);
-      this.handle.write(n === zChunk.length ? zChunk : zChunk.subarray(0, n), { at: zOffset });
-      zOffset += n;
-      zRemaining -= n;
-    }
+    this.writeBack();
+    growTable(this.handle, "inodes", growth);
     this.pathTableOffset += growth;
     this.bitmapOffset += growth;
     this.dataOffset += growth;
@@ -1026,7 +1388,6 @@ var VFSEngine = class _VFSEngine {
     const nameParent = new Int32Array(newCount);
     nameParent.set(this.nameParent.subarray(0, Math.min(this.nameParent.length, newCount)));
     this.nameParent = nameParent;
-    this.superblockDirty = true;
     return oldCount;
   }
   // ========== Data I/O ==========
@@ -1137,10 +1498,14 @@ var VFSEngine = class _VFSEngine {
   }
   // ========== Core inode creation helper ==========
   createInode(path, type, mode, size, data) {
-    const knownParentIdx = path === this.parentHintPath && this.pathIndexGen === this.parentHintGen ? this.parentHintIdx : -1;
-    this.parentHintPath = null;
+    const prepared = this.prepareInode(path, type, mode, size, data);
+    this.commitAllocations();
+    return this.publishInode(prepared);
+  }
+  /** Write everything a new inode will refer to. Until it is published nothing refers to any of it. */
+  prepareInode(path, type, mode, size, data) {
     const idx = this.findFreeInode();
-    const { offset: pathOff, length: pathLen } = this.appendPath(path);
+    const { offset: pathOffset, length: pathLength } = this.appendPath(path);
     const now = Date.now();
     let firstBlock = 0;
     let blockCount = 0;
@@ -1151,8 +1516,8 @@ var VFSEngine = class _VFSEngine {
     }
     const inode = {
       type,
-      pathOffset: pathOff,
-      pathLength: pathLen,
+      pathOffset,
+      pathLength,
       nlink: type === INODE_TYPE.DIRECTORY ? 2 : 1,
       mode,
       size,
@@ -1164,10 +1529,15 @@ var VFSEngine = class _VFSEngine {
       uid: this.processUid,
       gid: this.processGid
     };
+    return { idx, path, inode };
+  }
+  publishInode({ idx, path, inode }) {
+    const knownParentIdx = path === this.parentHintPath && this.pathIndexGen === this.parentHintGen ? this.parentHintIdx : -1;
+    this.parentHintPath = null;
     this.writeInode(idx, inode);
     this.setPathIndex(path, idx);
     this.pathIndexGen++;
-    this.nameParent[idx] = this.touchParentDir(path, now, knownParentIdx) + 1;
+    this.nameParent[idx] = this.touchParentDir(path, inode.mtime, knownParentIdx) + 1;
     return idx;
   }
   // ========== Hard links ==========
@@ -1200,6 +1570,7 @@ var VFSEngine = class _VFSEngine {
       uid: this.processUid,
       gid: this.processGid
     };
+    this.commitAllocations();
     this.writeInode(idx, inode);
     return idx;
   }
@@ -1276,45 +1647,81 @@ var VFSEngine = class _VFSEngine {
       this.nameParent[idx] = this.nameParent[promotedLinkIdx];
       this.linkInodes.delete(promoted);
       this.untrackLinkPath(idx, promoted);
-      this.releaseInode(promotedLinkIdx, this.readInode(promotedLinkIdx));
-      const { offset: pathOff, length: pathLen } = this.appendPath(promoted);
-      inode.pathOffset = pathOff;
-      inode.pathLength = pathLen;
+      const link = this.readInode(promotedLinkIdx);
+      inode.pathOffset = link.pathOffset;
+      inode.pathLength = link.pathLength;
       inode.nlink = this.nameCount(idx);
       inode.ctime = Date.now();
       this.writeInode(idx, inode);
+      this.releaseInode(promotedLinkIdx, link);
       this.deletePathIndex(path);
       return;
     }
     inode.nlink = 0;
-    this.freeBlockRange(inode.firstBlock, inode.blockCount);
     this.releaseInode(idx, inode);
+    this.freeBlockRange(inode.firstBlock, inode.blockCount);
     this.deletePathIndex(path);
   }
   /**
-   * Move the directory entry `oldPath` to `newPath`, rewriting whichever inode owns the
-   * name — the hard-link entry if it is a second name, otherwise the inode itself.
-   * Renaming a link must not touch the file it names, and renaming the file must not
-   * disturb the links pointing at it.
-   *
-   * The path index is the caller's to update; this only fixes the on-disk record and the
-   * link registry.
+   * Give the directory entry `oldPath` the path at `to`, on disk: in whichever inode owns the name,
+   * the hard-link entry if it is a second name, otherwise the inode itself. Renaming a link must not
+   * touch the file it names, and renaming the file must not disturb the links pointing at it.
    */
-  repathName(oldPath, newPath, idx, ctimeNow) {
-    const linkIdx = this.linkInodes.size === 0 ? void 0 : this.linkInodes.get(oldPath);
-    const ownerIdx = linkIdx ?? idx;
+  writeNewPath(oldPath, idx, to, ctimeNow, movedFrom) {
+    const ownerIdx = this.nameSlot(oldPath, idx);
     const owner = this.readInode(ownerIdx);
-    const { offset: pathOff, length: pathLen } = this.appendPath(newPath);
-    owner.pathOffset = pathOff;
-    owner.pathLength = pathLen;
+    owner.pathOffset = to.offset;
+    owner.pathLength = to.length;
     if (ctimeNow) owner.ctime = ctimeNow;
-    this.writeInode(ownerIdx, owner);
+    this.writeInode(ownerIdx, owner, movedFrom);
+  }
+  /** The same move in memory: the path index and the link registry. `newPath` must be free. */
+  moveName(oldPath, newPath, idx) {
+    const linkIdx = this.linkInodes.size === 0 ? void 0 : this.linkInodes.get(oldPath);
     if (linkIdx !== void 0) {
       this.linkInodes.delete(oldPath);
       this.linkInodes.set(newPath, linkIdx);
       this.untrackLinkPath(idx, oldPath);
       this.trackLinkPath(idx, newPath);
     }
+    this.deletePathIndex(oldPath);
+    this.setPathIndex(newPath, idx);
+  }
+  /**
+   * Everything a directory rename does after the directory itself: remove what the old directory at
+   * `to` still holds, and move what is under `from` along.
+   *
+   * Every entry stores its full path, so this is one write per entry, and a tab can go away among
+   * them. The directory's own record, written first, therefore says where it came from until this is
+   * done, and the next mount calls this again for whatever is left. Paths are only ever appended to
+   * the path table, so an entry under `to` whose path lies before the directory's own was there
+   * before the rename, and one behind it has already been moved.
+   */
+  completeDirectoryMove(dirIdx, from, to) {
+    const dir = this.readInode(dirIdx);
+    const oldPrefix = from + "/";
+    const newPrefix = to + "/";
+    if (this.hasDescendants(to)) {
+      const replaced = [];
+      for (const [path, idx] of this.pathIndex) {
+        if (path.startsWith(newPrefix) && this.readInode(this.nameSlot(path, idx)).pathOffset < dir.pathOffset) replaced.push(path);
+      }
+      for (const path of replaced) this.removeName(path, this.pathIndex.get(path));
+    }
+    const moving = [];
+    for (const [path, idx] of this.pathIndex) {
+      if (path.startsWith(oldPrefix)) moving.push({ path, idx, to: this.appendPath(to + path.substring(from.length)) });
+    }
+    this.commitAllocations();
+    for (const { path, idx, to: ref } of moving) {
+      const newPath = to + path.substring(from.length);
+      const there = this.pathIndex.get(newPath);
+      if (there !== void 0) this.removeName(newPath, there);
+      this.writeNewPath(path, idx, ref, 0);
+      this.moveName(path, newPath, idx);
+    }
+    this.pathIndexGen++;
+    this.writeInode(dirIdx, dir);
   }
   /**
    * Every OTHER name that reaches the same inode as `path`.
@@ -1391,53 +1798,48 @@ var VFSEngine = class _VFSEngine {
     }
     return { status: 0, data };
   }
+  /**
+   * The file a write to `path` lands in: an existing one (`idx`), or the path to create. Neither is
+   * a directory.
+   */
+  resolveWriteTarget(path) {
+    const parentStatus = this.ensureParent(path);
+    if (parentStatus !== 0) return { status: parentStatus, path };
+    let idx = this.resolvePathComponents(path, true);
+    if (idx === void 0) {
+      const linkTarget = this.resolveDanglingLink(path);
+      if (linkTarget === null) return { status: CODE_TO_STATUS.ELOOP, path };
+      if (linkTarget !== path) {
+        path = linkTarget;
+        const targetParentStatus = this.ensureParent(path);
+        if (targetParentStatus !== 0) return { status: targetParentStatus, path };
+        idx = this.resolvePathComponents(path, true);
+      }
+    }
+    const isDirectory = idx === void 0 ? this.isImplicitDirectory(path) : this.readInode(idx).type === INODE_TYPE.DIRECTORY;
+    return { status: isDirectory ? CODE_TO_STATUS.EISDIR : 0, path, idx };
+  }
   // ---- WRITE ----
   write(path, data, flags = 0) {
     const t0 = this.debug ? performance.now() : 0;
     path = this.normalizePath(path);
     const t1 = this.debug ? performance.now() : 0;
-    const parentStatus = this.ensureParent(path);
-    if (parentStatus !== 0) return { status: parentStatus };
-    const t2 = this.debug ? performance.now() : 0;
-    let existingIdx = this.resolvePathComponents(path, true);
-    if (existingIdx === void 0) {
-      const linkTarget = this.resolveDanglingLink(path);
-      if (linkTarget === null) return { status: CODE_TO_STATUS.ELOOP };
-      if (linkTarget !== path) {
-        path = linkTarget;
-        const targetParentStatus = this.ensureParent(path);
-        if (targetParentStatus !== 0) return { status: targetParentStatus };
-        existingIdx = this.resolvePathComponents(path, true);
-      }
-    }
+    const target = this.resolveWriteTarget(path);
+    if (target.status !== 0) return { status: target.status };
+    path = target.path;
+    const existingIdx = target.idx;
     const t3 = this.debug ? performance.now() : 0;
     let tAlloc = t3, tData = t3, tInode = t3;
     if (existingIdx !== void 0) {
       const inode = this.readInode(existingIdx);
-      if (inode.type === INODE_TYPE.DIRECTORY) return { status: CODE_TO_STATUS.EISDIR };
       const neededBlocks = Math.ceil(data.byteLength / this.blockSize);
-      if (neededBlocks <= inode.blockCount) {
-        tAlloc = this.debug ? performance.now() : 0;
-        this.writeData(inode.firstBlock, data);
-        tData = this.debug ? performance.now() : 0;
-        if (neededBlocks < inode.blockCount) {
-          this.freeBlockRange(inode.firstBlock + neededBlocks, inode.blockCount - neededBlocks);
-        }
-      } else {
-        this.freeBlockRange(inode.firstBlock, inode.blockCount);
-        const newFirst = this.allocateBlocks(neededBlocks);
-        tAlloc = this.debug ? performance.now() : 0;
-        this.writeData(newFirst, data);
-        tData = this.debug ? performance.now() : 0;
-        inode.firstBlock = newFirst;
-      }
-      inode.size = data.byteLength;
-      inode.blockCount = neededBlocks;
-      inode.mtime = inode.ctime = Date.now();
-      this.writeInode(existingIdx, inode);
+      const first = this.allocateForReplacement(inode, neededBlocks);
+      tAlloc = this.debug ? performance.now() : 0;
+      if (neededBlocks > 0) this.writeData(first, data);
+      tData = this.debug ? performance.now() : 0;
+      this.setContents(existingIdx, inode, first, neededBlocks, data.byteLength);
       tInode = this.debug ? performance.now() : 0;
     } else {
-      if (this.isImplicitDirectory(path)) return { status: CODE_TO_STATUS.EISDIR };
       const mode = DEFAULT_FILE_MODE & ~(this.umask & 511);
       this.createInode(path, INODE_TYPE.FILE, mode, data.byteLength, data);
       tAlloc = this.debug ? performance.now() : 0;
@@ -1445,13 +1847,11 @@ var VFSEngine = class _VFSEngine {
       tInode = tAlloc;
     }
     this.commitPending();
-    if (flags & 1) {
-      this.handle.flush();
-    }
+    if (flags & 1) this.flush();
     const tFlush = this.debug ? performance.now() : 0;
     if (this.debug) {
       const existing = existingIdx !== void 0;
-      console.log(`[VFS write] path=${path} size=${data.byteLength} ${existing ? "UPDATE" : "CREATE"} normalize=${(t1 - t0).toFixed(3)}ms parent=${(t2 - t1).toFixed(3)}ms resolve=${(t3 - t2).toFixed(3)}ms alloc=${(tAlloc - t3).toFixed(3)}ms data=${(tData - tAlloc).toFixed(3)}ms inode=${(tInode - tData).toFixed(3)}ms flush=${(tFlush - tInode).toFixed(3)}ms TOTAL=${(tFlush - t0).toFixed(3)}ms`);
+      console.log(`[VFS write] path=${path} size=${data.byteLength} ${existing ? "UPDATE" : "CREATE"} normalize=${(t1 - t0).toFixed(3)}ms resolve=${(t3 - t1).toFixed(3)}ms alloc=${(tAlloc - t3).toFixed(3)}ms data=${(tData - tAlloc).toFixed(3)}ms inode=${(tInode - tData).toFixed(3)}ms flush=${(tFlush - tInode).toFixed(3)}ms TOTAL=${(tFlush - t0).toFixed(3)}ms`);
     }
     return { status: 0 };
   }
@@ -1468,34 +1868,13 @@ var VFSEngine = class _VFSEngine {
     const neededBlocks = Math.ceil(combinedSize / this.blockSize);
     if (neededBlocks <= inode.blockCount) {
       this.handle.write(data, { at: this.dataOffset + inode.firstBlock * this.blockSize + inode.size });
-      inode.size = combinedSize;
-      inode.mtime = inode.ctime = Date.now();
-      this.writeInode(existingIdx, inode);
+      this.setContents(existingIdx, inode, inode.firstBlock, inode.blockCount, combinedSize);
       this.commitPending();
       return { status: 0 };
     }
-    const newFirst = this.allocateBlocks(neededBlocks);
-    const newBase = this.dataOffset + newFirst * this.blockSize;
-    if (inode.size > 0) {
-      const oldBase = this.dataOffset + inode.firstBlock * this.blockSize;
-      const CHUNK = 4 * 1024 * 1024;
-      const scratch = new Uint8Array(Math.min(CHUNK, inode.size));
-      let copied = 0;
-      while (copied < inode.size) {
-        const n = Math.min(CHUNK, inode.size - copied);
-        const slice = n < scratch.length ? scratch.subarray(0, n) : scratch;
-        this.handle.read(slice, { at: oldBase + copied });
-        this.handle.write(slice, { at: newBase + copied });
-        copied += n;
-      }
-    }
-    this.freeBlockRange(inode.firstBlock, inode.blockCount);
-    this.handle.write(data, { at: newBase + inode.size });
-    inode.firstBlock = newFirst;
-    inode.blockCount = neededBlocks;
-    inode.size = combinedSize;
-    inode.mtime = inode.ctime = Date.now();
-    this.writeInode(existingIdx, inode);
+    const first = this.copyToLargerRun(inode, neededBlocks);
+    this.handle.write(data, { at: this.blockAt(first) + inode.size });
+    this.setContents(existingIdx, inode, first, neededBlocks, combinedSize);
     this.commitPending();
     return { status: 0 };
   }
@@ -1595,7 +1974,7 @@ var VFSEngine = class _VFSEngine {
   mkdirRecursive(path, reqMode = 511) {
     const parts = path.split("/").filter(Boolean);
     let current = "";
-    let firstCreated = null;
+    const missing = [];
     let parentIdx = -1;
     for (const part of parts) {
       current += "/" + part;
@@ -1608,17 +1987,19 @@ var VFSEngine = class _VFSEngine {
         parentIdx = idx;
         continue;
       }
+      missing.push(this.prepareInode(current, INODE_TYPE.DIRECTORY, this.dirModeFor(reqMode), 0));
+    }
+    if (missing.length) this.commitAllocations();
+    for (const dir of missing) {
       if (parentIdx >= 0) {
-        this.parentHintPath = current;
+        this.parentHintPath = dir.path;
         this.parentHintIdx = parentIdx;
         this.parentHintGen = this.pathIndexGen;
       }
-      parentIdx = this.createInode(current, INODE_TYPE.DIRECTORY, this.dirModeFor(reqMode), 0);
-      if (!firstCreated) firstCreated = current;
+      parentIdx = this.publishInode(dir);
     }
     this.commitPending();
-    const result = firstCreated ? encoder.encode(firstCreated) : void 0;
-    return { status: 0, data: result ?? null };
+    return { status: 0, data: missing.length ? encoder.encode(missing[0].path) : null };
   }
   // ---- RMDIR ----
   rmdir(path, flags = 0) {
@@ -1737,42 +2118,19 @@ var VFSEngine = class _VFSEngine {
       if (srcIsDir && !dstIsDir) return { status: CODE_TO_STATUS.ENOTDIR };
       if (!srcIsDir && dstIsDir) return { status: CODE_TO_STATUS.EISDIR };
     }
-    if (existingIdx !== void 0 || targetIsImplicitDir) {
-      let cleanDescendants = targetIsImplicitDir;
-      if (existingIdx !== void 0) {
-        cleanDescendants = this.readInode(existingIdx).type === INODE_TYPE.DIRECTORY;
-        this.removeName(newPath, existingIdx);
-      }
-      if (cleanDescendants) {
-        for (const desc of this.getAllDescendants(newPath)) {
-          this.removeName(desc, this.pathIndex.get(desc));
-        }
-      }
-    }
     const inode = this.readInode(idx);
     const slot = this.nameSlot(oldPath, idx);
     const oldParentIdx = this.nameParent[slot] - 1;
     const now = Date.now();
-    this.repathName(oldPath, newPath, idx, now);
-    this.deletePathIndex(oldPath);
-    this.setPathIndex(newPath, idx);
+    const contentsMove = inode.type === INODE_TYPE.DIRECTORY && (this.hasDescendants(oldPath) || this.hasDescendants(newPath));
+    const oldRef = { offset: inode.pathOffset, length: inode.pathLength };
+    const newRef = this.appendPath(newPath);
+    this.commitAllocations();
+    this.writeNewPath(oldPath, idx, newRef, now, contentsMove ? oldRef : void 0);
+    if (existingIdx !== void 0) this.removeName(newPath, existingIdx);
+    this.moveName(oldPath, newPath, idx);
     this.pathIndexGen++;
-    if (inode.type === INODE_TYPE.DIRECTORY) {
-      const prefix = oldPath === "/" ? "/" : oldPath + "/";
-      const toRename = [];
-      for (const [p, i] of this.pathIndex) {
-        if (p.startsWith(prefix)) {
-          toRename.push([p, i]);
-        }
-      }
-      for (const [p, i] of toRename) {
-        const suffix = p.substring(oldPath.length);
-        const childNewPath = newPath + suffix;
-        this.repathName(p, childNewPath, i, 0);
-        this.deletePathIndex(p);
-        this.setPathIndex(childNewPath, i);
-      }
-    }
+    if (contentsMove) this.completeDirectoryMove(idx, oldPath, newPath);
     this.nameParent[slot] = this.touchRenameDirs(oldPath, newPath, now, newParentIdx, oldParentIdx) + 1;
     this.commitPending();
     return { status: 0 };
@@ -1792,51 +2150,14 @@ var VFSEngine = class _VFSEngine {
     if (idx === void 0) return { status: this.resolveFailureStatus() };
     const inode = this.readInode(idx);
     if (inode.type === INODE_TYPE.DIRECTORY) return { status: CODE_TO_STATUS.EISDIR };
-    if (len === 0) {
-      this.freeBlockRange(inode.firstBlock, inode.blockCount);
-      inode.firstBlock = 0;
-      inode.blockCount = 0;
-      inode.size = 0;
-    } else if (len < inode.size) {
-      const neededBlocks = Math.ceil(len / this.blockSize);
-      if (neededBlocks < inode.blockCount) {
-        this.freeBlockRange(inode.firstBlock + neededBlocks, inode.blockCount - neededBlocks);
-      }
-      inode.blockCount = neededBlocks;
-      inode.size = len;
-    } else if (len > inode.size) {
-      const neededBlocks = Math.ceil(len / this.blockSize);
-      if (neededBlocks > inode.blockCount) {
-        const knownZeroFrom = this.handle.getSize();
-        const newFirst = this.allocateBlocks(neededBlocks);
-        const newBase = this.dataOffset + newFirst * this.blockSize;
-        if (inode.size > 0) {
-          const oldBase = this.dataOffset + inode.firstBlock * this.blockSize;
-          const CHUNK = 4 * 1024 * 1024;
-          const scratch = new Uint8Array(Math.min(CHUNK, inode.size));
-          let copied = 0;
-          while (copied < inode.size) {
-            const n = Math.min(CHUNK, inode.size - copied);
-            const slice = n < scratch.length ? scratch.subarray(0, n) : scratch;
-            this.handle.read(slice, { at: oldBase + copied });
-            this.handle.write(slice, { at: newBase + copied });
-            copied += n;
-          }
-        }
-        this.freeBlockRange(inode.firstBlock, inode.blockCount);
-        this.zeroFileRange(newBase + inode.size, len - inode.size, knownZeroFrom);
-        inode.firstBlock = newFirst;
-      } else {
-        this.zeroFileRange(
-          this.dataOffset + inode.firstBlock * this.blockSize + inode.size,
-          len - inode.size
-        );
-      }
-      inode.blockCount = neededBlocks;
-      inode.size = len;
+    const neededBlocks = Math.ceil(len / this.blockSize);
+    let first = inode.firstBlock;
+    if (len > inode.size) {
+      const knownZeroFrom = this.handle.getSize();
+      if (neededBlocks > inode.blockCount) first = this.copyToLargerRun(inode, neededBlocks);
+      this.zeroFileRange(this.blockAt(first) + inode.size, len - inode.size, knownZeroFrom);
     }
-    inode.mtime = inode.ctime = Date.now();
-    this.writeInode(idx, inode);
+    this.setContents(idx, inode, first, neededBlocks, len);
     this.commitPending();
     return { status: 0 };
   }
@@ -1852,44 +2173,24 @@ var VFSEngine = class _VFSEngine {
       return { status: CODE_TO_STATUS.EEXIST };
     }
     if (srcPath === destPath) return { status: 0 };
-    const srcSize = srcInode.size;
-    const srcFirstBlock = srcInode.firstBlock;
-    const srcMode = srcInode.mode;
-    const emptyStatus = this.write(destPath, new Uint8Array(0));
-    if (emptyStatus.status !== 0) return emptyStatus;
-    if (srcSize === 0) {
-      const emptyIdx = this.resolvePathComponents(destPath, true);
-      if (emptyIdx !== void 0) {
-        const emptyInode = this.readInode(emptyIdx);
-        emptyInode.mode = emptyInode.mode & ~4095 | srcMode & 4095;
-        this.writeInode(emptyIdx, emptyInode);
-        this.commitPending();
-      }
-      return { status: 0 };
+    const dest = this.resolveWriteTarget(destPath);
+    if (dest.status !== 0) return { status: dest.status };
+    const mode = S_IFREG | srcInode.mode & 4095;
+    const { size } = srcInode;
+    const blockCount = Math.ceil(size / this.blockSize);
+    const prepared = dest.idx === void 0 ? this.prepareInode(dest.path, INODE_TYPE.FILE, mode, size) : { idx: dest.idx, path: dest.path, inode: this.readInode(dest.idx) };
+    const { inode } = prepared;
+    const first = dest.idx === void 0 || dest.idx === srcIdx ? this.allocateBlocks(blockCount) : this.allocateForReplacement(inode, blockCount);
+    copyWithin(this.handle, this.blockAt(srcInode.firstBlock), this.blockAt(first), size);
+    if (dest.idx === void 0) {
+      inode.firstBlock = first;
+      inode.blockCount = blockCount;
+      this.commitAllocations();
+      this.publishInode(prepared);
+    } else {
+      inode.mode = inode.mode & S_IFMT | srcInode.mode & 4095;
+      this.setContents(dest.idx, inode, first, blockCount, size);
     }
-    const destIdx = this.resolvePathComponents(destPath, true);
-    if (destIdx === void 0) return { status: CODE_TO_STATUS.EIO };
-    const destInode = this.readInode(destIdx);
-    const neededBlocks = Math.ceil(srcSize / this.blockSize);
-    const newFirst = this.allocateBlocks(neededBlocks);
-    const newBase = this.dataOffset + newFirst * this.blockSize;
-    const srcBase = this.dataOffset + srcFirstBlock * this.blockSize;
-    const CHUNK = 4 * 1024 * 1024;
-    const scratch = new Uint8Array(Math.min(CHUNK, srcSize));
-    let copied = 0;
-    while (copied < srcSize) {
-      const n = Math.min(CHUNK, srcSize - copied);
-      const slice = n < scratch.length ? scratch.subarray(0, n) : scratch;
-      this.handle.read(slice, { at: srcBase + copied });
-      this.handle.write(slice, { at: newBase + copied });
-      copied += n;
-    }
-    destInode.firstBlock = newFirst;
-    destInode.blockCount = neededBlocks;
-    destInode.size = srcSize;
-    destInode.mtime = destInode.ctime = Date.now();
-    destInode.mode = destInode.mode & ~4095 | srcMode & 4095;
-    this.writeInode(destIdx, destInode);
     this.commitPending();
     return { status: 0 };
   }
@@ -2070,10 +2371,10 @@ var VFSEngine = class _VFSEngine {
       const parentStatus = this.ensureParent(path);
       if (parentStatus !== 0) return { status: parentStatus, data: null };
       idx = this.createInode(path, INODE_TYPE.FILE, this.fileModeFor(reqMode), 0);
+      this.commitPending();
     } else if (hasExcl && hasCreate) {
       return { status: CODE_TO_STATUS.EEXIST, data: null };
-    }
-    if (hasTrunc) {
+    } else if (hasTrunc) {
       this.truncate(path, 0);
     }
     const fd = this.nextFd++;
@@ -2115,49 +2416,16 @@ var VFSEngine = class _VFSEngine {
     const isAppend = (entry.flags & 1024) !== 0;
     const pos = isAppend ? inode.size : position ?? entry.position;
     const endPos = pos + data.byteLength;
-    if (endPos > inode.size) {
-      const neededBlocks = Math.ceil(endPos / this.blockSize);
-      if (neededBlocks > inode.blockCount) {
-        const knownZeroFrom = this.handle.getSize();
-        const newFirst = this.allocateBlocks(neededBlocks);
-        const newBase = this.dataOffset + newFirst * this.blockSize;
-        const oldBase = this.dataOffset + inode.firstBlock * this.blockSize;
-        if (inode.size > 0) {
-          const CHUNK = 4 * 1024 * 1024;
-          const scratch = new Uint8Array(Math.min(CHUNK, inode.size));
-          let copied = 0;
-          while (copied < inode.size) {
-            const n = Math.min(CHUNK, inode.size - copied);
-            const slice = n < scratch.length ? scratch.subarray(0, n) : scratch;
-            this.handle.read(slice, { at: oldBase + copied });
-            this.handle.write(slice, { at: newBase + copied });
-            copied += n;
-          }
-        }
-        this.freeBlockRange(inode.firstBlock, inode.blockCount);
-        if (pos > inode.size) {
-          this.zeroFileRange(newBase + inode.size, pos - inode.size, knownZeroFrom);
-        }
-        this.handle.write(data, { at: newBase + pos });
-        inode.firstBlock = newFirst;
-        inode.blockCount = neededBlocks;
-      } else {
-        if (pos > inode.size) {
-          this.zeroFileRange(
-            this.dataOffset + inode.firstBlock * this.blockSize + inode.size,
-            pos - inode.size
-          );
-        }
-        const dataOffset = this.dataOffset + inode.firstBlock * this.blockSize + pos;
-        this.handle.write(data, { at: dataOffset });
-      }
-      inode.size = endPos;
-    } else {
-      const dataOffset = this.dataOffset + inode.firstBlock * this.blockSize + pos;
-      this.handle.write(data, { at: dataOffset });
+    const neededBlocks = Math.ceil(endPos / this.blockSize);
+    let { firstBlock: first, blockCount } = inode;
+    const knownZeroFrom = neededBlocks > blockCount ? this.handle.getSize() : Infinity;
+    if (neededBlocks > blockCount) {
+      first = this.copyToLargerRun(inode, neededBlocks);
+      blockCount = neededBlocks;
     }
-    inode.mtime = inode.ctime = Date.now();
-    this.writeInode(entry.inodeIdx, inode);
+    this.zeroFileRange(this.blockAt(first) + inode.size, pos - inode.size, knownZeroFrom);
+    this.handle.write(data, { at: this.blockAt(first) + pos });
+    this.setContents(entry.inodeIdx, inode, first, blockCount, Math.max(inode.size, endPos));
     if (position === null) {
       entry.position = endPos;
     }
@@ -2222,8 +2490,7 @@ var VFSEngine = class _VFSEngine {
    */
   fsync(fd) {
     if (fd !== void 0 && !this.fdTable.has(fd)) return { status: CODE_TO_STATUS.EBADF };
-    this.commitPending();
-    this.handle.flush();
+    this.flush();
     return { status: 0 };
   }
   // ---- FCHMOD ----
@@ -2346,7 +2613,10 @@ var VFSEngine = class _VFSEngine {
    */
   isImplicitDirectory(path) {
     if (path === "/") return false;
-    if (this.pathIndex.has(path)) return false;
+    return !this.pathIndex.has(path) && this.hasDescendants(path);
+  }
+  /** Whether anything lies under `path` (any path but the root, which is not counted for). */
+  hasDescendants(path) {
     if (this.descCountGen < this.pathIndexGen) this.rebuildDescCount();
     return (this.descCount.get(path) ?? 0) > 0;
   }
@@ -2617,14 +2887,39 @@ var VFSEngine = class _VFSEngine {
     return result;
   }
   flush() {
-    if (this.dirTimesDirty.size) this.persistDirTimes();
+    this.writeBack();
     this.handle.flush();
   }
 };
 
 // src/opfs-engine.ts
 var encoder2 = new TextEncoder();
-var VFS_TYPE_MAGIC = 1447449377;
+function withoutVolumeFiles(dir) {
+  const guard = (name) => {
+    if (name === VOLUME_FILE || name === VOLUME_TMP_FILE) throw new DOMException(`${name} is the volume itself`, "NotFoundError");
+  };
+  return {
+    kind: "directory",
+    name: dir.name,
+    async getFileHandle(name, opts) {
+      guard(name);
+      return dir.getFileHandle(name, opts);
+    },
+    async getDirectoryHandle(name, opts) {
+      guard(name);
+      return dir.getDirectoryHandle(name, opts);
+    },
+    async removeEntry(name, opts) {
+      guard(name);
+      return dir.removeEntry(name, opts);
+    },
+    async *entries() {
+      for await (const entry of dir.entries()) {
+        if (entry[0] !== VOLUME_FILE && entry[0] !== VOLUME_TMP_FILE) yield entry;
+      }
+    }
+  };
+}
 var TYPE_FILE = 1;
 var TYPE_DIRECTORY = 2;
 var OK = 0;
@@ -2652,7 +2947,7 @@ var OPFSEngine = class {
   processUid = 0;
   processGid = 0;
   async init(rootDir, opts) {
-    this.rootDir = rootDir;
+    this.rootDir = withoutVolumeFiles(rootDir);
     this.processUid = opts?.uid ?? 0;
     this.processGid = opts?.gid ?? 0;
   }
@@ -3217,7 +3512,7 @@ var OPFSEngine = class {
     const free = Math.max(0, Math.floor((quota - usage) / BSIZE));
     const buf = new Uint8Array(24);
     const dv = new DataView(buf.buffer);
-    dv.setUint32(0, VFS_TYPE_MAGIC, true);
+    dv.setUint32(0, VFS_MAGIC, true);
     dv.setUint32(4, BSIZE, true);
     dv.setUint32(8, Math.min(blocks, 4294967295), true);
     dv.setUint32(12, Math.min(free, 4294967295), true);
@@ -4818,7 +5113,7 @@ async function followerLoop() {
     }
   }
 }
-var OPFS_SKIP = /* @__PURE__ */ new Set([".vfs.bin", ".vfs.bin.tmp"]);
+var OPFS_SKIP = /* @__PURE__ */ new Set([VOLUME_FILE, VOLUME_TMP_FILE]);
 async function openVolumeExclusive(fileHandle) {
   const DEADLINE_MS = 3e3;
   const RETRY_MS = 50;
@@ -4895,43 +5190,6 @@ function resolveLimits(input) {
   return { ...DEFAULT_LIMITS, ...input };
 }
 var activeLimits = { ...DEFAULT_LIMITS };
-function quickValidateVFS(handle, fileSize, limits) {
-  if (fileSize < SUPERBLOCK.SIZE) return `file too small (${fileSize} bytes)`;
-  const buf = new Uint8Array(SUPERBLOCK.SIZE);
-  handle.read(buf, { at: 0 });
-  const v = new DataView(buf.buffer);
-  const magic = v.getUint32(SUPERBLOCK.MAGIC, true);
-  if (magic !== VFS_MAGIC) return `bad magic 0x${magic.toString(16)}`;
-  const version = v.getUint32(SUPERBLOCK.VERSION, true);
-  if (version !== VFS_VERSION) return `unsupported version ${version}`;
-  const inodeCount = v.getUint32(SUPERBLOCK.INODE_COUNT, true);
-  const blockSize = v.getUint32(SUPERBLOCK.BLOCK_SIZE, true);
-  const totalBlocks = v.getUint32(SUPERBLOCK.TOTAL_BLOCKS, true);
-  const freeBlocks = v.getUint32(SUPERBLOCK.FREE_BLOCKS, true);
-  const inodeTableOffset = v.getFloat64(SUPERBLOCK.INODE_OFFSET, true);
-  const pathTableOffset = v.getFloat64(SUPERBLOCK.PATH_OFFSET, true);
-  const dataOffset = v.getFloat64(SUPERBLOCK.DATA_OFFSET, true);
-  const bitmapOffset = v.getFloat64(SUPERBLOCK.BITMAP_OFFSET, true);
-  const pathUsed = v.getUint32(SUPERBLOCK.PATH_USED, true);
-  if (blockSize === 0 || (blockSize & blockSize - 1) !== 0) return `invalid block size ${blockSize}`;
-  if (inodeCount === 0) return "inode count is 0";
-  if (inodeCount > limits.maxInodes) return `inode count ${inodeCount} exceeds maximum ${limits.maxInodes}`;
-  if (totalBlocks > limits.maxBlocks) return `total blocks ${totalBlocks} exceeds maximum ${limits.maxBlocks}`;
-  if (freeBlocks > totalBlocks) return `free blocks (${freeBlocks}) exceeds total (${totalBlocks})`;
-  if (!Number.isFinite(inodeTableOffset) || inodeTableOffset < 0 || !Number.isFinite(pathTableOffset) || pathTableOffset < 0 || !Number.isFinite(bitmapOffset) || bitmapOffset < 0 || !Number.isFinite(dataOffset) || dataOffset < 0) return "non-finite or negative section offset";
-  if (inodeTableOffset !== SUPERBLOCK.SIZE) return `inode table offset ${inodeTableOffset} (expected ${SUPERBLOCK.SIZE})`;
-  const expectedPathOffset = inodeTableOffset + inodeCount * INODE_SIZE;
-  if (pathTableOffset !== expectedPathOffset) return `path table offset ${pathTableOffset} (expected ${expectedPathOffset})`;
-  if (bitmapOffset <= pathTableOffset) return "bitmap offset must be after path table";
-  if (dataOffset <= bitmapOffset) return "data offset must be after bitmap";
-  const pathTableSize = bitmapOffset - pathTableOffset;
-  if (pathUsed > pathTableSize) return `path used (${pathUsed}) exceeds path table size (${pathTableSize})`;
-  if (pathTableSize > limits.maxPathTable) return `path table size ${pathTableSize} exceeds maximum ${limits.maxPathTable}`;
-  const expectedMinSize = dataOffset + totalBlocks * blockSize;
-  if (expectedMinSize > limits.maxVFSSize) return `computed layout size ${expectedMinSize} exceeds maximum ${limits.maxVFSSize}`;
-  if (fileSize < expectedMinSize) return `file size ${fileSize} too small for layout (need ${expectedMinSize})`;
-  return null;
-}
 async function initEngine(config) {
   debug = config.debug ?? false;
   _forceSpinConfig = config.forceSpin;
@@ -4943,22 +5201,9 @@ async function initEngine(config) {
       rootDir = await rootDir.getDirectoryHandle(segment, { create: true });
     }
   }
-  const vfsFileHandle = await rootDir.getFileHandle(".vfs.bin", { create: true });
+  const vfsFileHandle = await rootDir.getFileHandle(VOLUME_FILE, { create: true });
   const vfsHandle = await openVolumeExclusive(vfsFileHandle);
   vfsVolumeHandle = vfsHandle;
-  const vfsSize = vfsHandle.getSize();
-  if (vfsSize > 0) {
-    const validationError = quickValidateVFS(vfsHandle, vfsSize, activeLimits);
-    if (validationError) {
-      try {
-        vfsHandle.close();
-      } catch (_) {
-      }
-      vfsVolumeHandle = null;
-      throw new Error(`Corrupt VFS: ${validationError}`);
-    }
-  }
-  const wasFresh = vfsSize === 0;
   try {
     engine.init(vfsHandle, {
       uid: config.uid,
@@ -4973,9 +5218,10 @@ async function initEngine(config) {
       vfsHandle.close();
     } catch (_) {
     }
+    vfsVolumeHandle = null;
     throw err;
   }
-  if (wasFresh) {
+  if (engine.formatted) {
     await populateVFSFromOPFS(rootDir, "");
     engine.flush();
   }
