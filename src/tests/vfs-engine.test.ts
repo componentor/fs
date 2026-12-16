@@ -707,10 +707,10 @@ describe('VFSEngine', () => {
         .toThrow('Corrupt VFS: path used');
     });
 
-    it('should reject file too small for declared layout', () => {
+    it('should reject a file that ends before its data region', () => {
       const h = createFormattedHandle();
-      // Set total blocks to a huge number, but file is still the same small size
-      patchU32(h, SUPERBLOCK.TOTAL_BLOCKS, 1000000);
+      // (One that ends inside the data region is a trim that was cut short: see mount-repair.)
+      h.truncate(calculateLayout().dataOffset - 1);
       const e = new VFSEngine();
       expect(() => e.init(h as unknown as FileSystemSyncAccessHandle))
         .toThrow('Corrupt VFS: file size');

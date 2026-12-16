@@ -36,7 +36,7 @@ self.addEventListener('unhandledrejection', (e) => {
   const reason = (e as PromiseRejectionEvent).reason;
   console.error('[sync-relay] unhandled rejection:', reason?.message ?? String(reason), reason?.stack ?? '');
 });
-import { VFS_MAGIC, VFS_VERSION, SUPERBLOCK, INODE_SIZE } from '../vfs/layout.js';
+import { VOLUME_FILE, VOLUME_TMP_FILE } from '../vfs/layout.js';
 import { dispatchOp } from '../protocol/dispatch.js';
 import { workerFromSource, terminateWorker } from './worker-blob.js';
 // The OPFS mirror worker, embedded so this relay can start it without a resolvable URL.
@@ -1079,7 +1079,7 @@ async function followerLoop(): Promise<void> {
 
 // ========== OPFS directory scanning (for auto-populate on fresh VFS) ==========
 
-const OPFS_SKIP = new Set(['.vfs.bin', '.vfs.bin.tmp']);
+const OPFS_SKIP = new Set([VOLUME_FILE, VOLUME_TMP_FILE]);
 
 /**
  * Take the volume's exclusive handle, waiting out the previous owner's teardown.
@@ -1198,12 +1198,6 @@ async function populateVFSFromOPFS(
   }
 }
 
-/**
- * Quick superblock validation — reads only 64 bytes to detect corruption
- * BEFORE engine.init() runs. Prevents hangs from corrupt values causing
- * huge allocations or blocking Atomics loops.
- * Returns null if valid, or an error description string if corrupt.
- */
 interface ResolvedLimits {
   maxInodes: number;
   maxBlocks: number;
@@ -1226,61 +1220,6 @@ function resolveLimits(input?: Partial<ResolvedLimits>): ResolvedLimits {
 
 // Active limits for this worker instance
 let activeLimits: ResolvedLimits = { ...DEFAULT_LIMITS };
-
-function quickValidateVFS(handle: FileSystemSyncAccessHandle, fileSize: number, limits: ResolvedLimits): string | null {
-  if (fileSize < SUPERBLOCK.SIZE) return `file too small (${fileSize} bytes)`;
-
-  const buf = new Uint8Array(SUPERBLOCK.SIZE);
-  handle.read(buf, { at: 0 });
-  const v = new DataView(buf.buffer);
-
-  const magic = v.getUint32(SUPERBLOCK.MAGIC, true);
-  if (magic !== VFS_MAGIC) return `bad magic 0x${magic.toString(16)}`;
-  const version = v.getUint32(SUPERBLOCK.VERSION, true);
-  if (version !== VFS_VERSION) return `unsupported version ${version}`;
-
-  const inodeCount = v.getUint32(SUPERBLOCK.INODE_COUNT, true);
-  const blockSize = v.getUint32(SUPERBLOCK.BLOCK_SIZE, true);
-  const totalBlocks = v.getUint32(SUPERBLOCK.TOTAL_BLOCKS, true);
-  const freeBlocks = v.getUint32(SUPERBLOCK.FREE_BLOCKS, true);
-  const inodeTableOffset = v.getFloat64(SUPERBLOCK.INODE_OFFSET, true);
-  const pathTableOffset = v.getFloat64(SUPERBLOCK.PATH_OFFSET, true);
-  const dataOffset = v.getFloat64(SUPERBLOCK.DATA_OFFSET, true);
-  const bitmapOffset = v.getFloat64(SUPERBLOCK.BITMAP_OFFSET, true);
-  const pathUsed = v.getUint32(SUPERBLOCK.PATH_USED, true);
-
-  // Basic field sanity
-  if (blockSize === 0 || (blockSize & (blockSize - 1)) !== 0) return `invalid block size ${blockSize}`;
-  if (inodeCount === 0) return 'inode count is 0';
-  if (inodeCount > limits.maxInodes) return `inode count ${inodeCount} exceeds maximum ${limits.maxInodes}`;
-  if (totalBlocks > limits.maxBlocks) return `total blocks ${totalBlocks} exceeds maximum ${limits.maxBlocks}`;
-  if (freeBlocks > totalBlocks) return `free blocks (${freeBlocks}) exceeds total (${totalBlocks})`;
-
-  // Offsets must be finite positive numbers
-  if (!Number.isFinite(inodeTableOffset) || inodeTableOffset < 0 ||
-      !Number.isFinite(pathTableOffset) || pathTableOffset < 0 ||
-      !Number.isFinite(bitmapOffset) || bitmapOffset < 0 ||
-      !Number.isFinite(dataOffset) || dataOffset < 0) return 'non-finite or negative section offset';
-
-  // Section ordering
-  if (inodeTableOffset !== SUPERBLOCK.SIZE) return `inode table offset ${inodeTableOffset} (expected ${SUPERBLOCK.SIZE})`;
-  const expectedPathOffset = inodeTableOffset + inodeCount * INODE_SIZE;
-  if (pathTableOffset !== expectedPathOffset) return `path table offset ${pathTableOffset} (expected ${expectedPathOffset})`;
-  if (bitmapOffset <= pathTableOffset) return 'bitmap offset must be after path table';
-  if (dataOffset <= bitmapOffset) return 'data offset must be after bitmap';
-
-  // Path table bounds
-  const pathTableSize = bitmapOffset - pathTableOffset;
-  if (pathUsed > pathTableSize) return `path used (${pathUsed}) exceeds path table size (${pathTableSize})`;
-  if (pathTableSize > limits.maxPathTable) return `path table size ${pathTableSize} exceeds maximum ${limits.maxPathTable}`;
-
-  // File size vs declared layout
-  const expectedMinSize = dataOffset + totalBlocks * blockSize;
-  if (expectedMinSize > limits.maxVFSSize) return `computed layout size ${expectedMinSize} exceeds maximum ${limits.maxVFSSize}`;
-  if (fileSize < expectedMinSize) return `file size ${fileSize} too small for layout (need ${expectedMinSize})`;
-
-  return null;
-}
 
 async function initEngine(config: {
   root: string;
@@ -1310,26 +1249,12 @@ async function initEngine(config: {
   }
 
   // Open VFS binary file with exclusive sync access
-  const vfsFileHandle = await rootDir.getFileHandle('.vfs.bin', { create: true });
+  const vfsFileHandle = await rootDir.getFileHandle(VOLUME_FILE, { create: true });
   const vfsHandle = await openVolumeExclusive(vfsFileHandle);
   vfsVolumeHandle = vfsHandle;
 
-  // Pre-validate vfs.bin BEFORE engine.init() to prevent hangs from corrupt data
-  // causing huge allocations or blocking Atomics loops. Throws early so the caller
-  // can offer repair instead of silently losing data.
-  const vfsSize = vfsHandle.getSize();
-  if (vfsSize > 0) {
-    const validationError = quickValidateVFS(vfsHandle, vfsSize, activeLimits);
-    if (validationError) {
-      try { vfsHandle.close(); } catch (_) {}
-      vfsVolumeHandle = null;
-      throw new Error(`Corrupt VFS: ${validationError}`);
-    }
-  }
-
-  const wasFresh = vfsSize === 0;
-
-  // Initialize VFS engine — release handle on corruption/failure
+  // Initialize VFS engine — release handle on corruption/failure. It checks every layout field
+  // against the limits before it allocates or moves anything by it.
   try {
     engine.init(vfsHandle, {
       uid: config.uid,
@@ -1342,12 +1267,13 @@ async function initEngine(config: {
   } catch (err) {
     // Release the exclusive sync handle so it can be re-acquired
     try { vfsHandle.close(); } catch (_) {}
+    vfsVolumeHandle = null;
     throw err;
   }
 
   // Auto-populate fresh VFS from existing OPFS files (streamed one file
   // at a time — see populateVFSFromOPFS for why).
-  if (wasFresh) {
+  if (engine.formatted) {
     await populateVFSFromOPFS(rootDir, '');
     engine.flush();
   }

@@ -21,7 +21,7 @@
  * from the one that was reverted.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { VFSEngine } from '../src/vfs/engine.js';
 import { MockSyncHandle } from './helpers/mock-handle.js';
 import { decodeStats } from '../src/stats.js';
@@ -726,10 +726,11 @@ function remountOf(h: MockSyncHandle): VFSEngine {
   return next;
 }
 
-describe('mount rejects a corrupt hard-link entry rather than mounting a lie', () => {
-  it('a link whose target inode is free fails the mount', () => {
+describe('mount leaves out a corrupt hard-link entry rather than mounting a lie', () => {
+  it('a link whose target inode is free is not there; the rest of the volume is', () => {
     engine.write('/a.txt', enc('x'));
     engine.link('/a.txt', '/b.txt');
+    engine.write('/c.txt', enc('y'));
 
     // Free the target inode behind the engine's back, the way a torn write would.
     const raw = new Uint8Array(handle.getSize());
@@ -739,6 +740,10 @@ describe('mount rejects a corrupt hard-link entry rather than mounting a lie', (
     raw[INODE_TABLE_OFFSET + 1 * 64] = INODE_TYPE.FREE;
     handle.write(raw, { at: 0 });
 
-    expect(() => remount()).toThrow(/Corrupt VFS/);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const next = remountOf(handle);
+    expect(names(next).sort()).toEqual(['/', '/c.txt']);
+    expect(warn.mock.calls.join()).toMatch(/a hard link to inode 1, which is not there/);
+    warn.mockRestore();
   });
 });

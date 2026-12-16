@@ -9,6 +9,20 @@
 export const VFS_MAGIC = 0x56465321;
 export const VFS_VERSION = 1;
 
+/** The files a volume is kept in, at the OPFS root of its instance: itself, and a repair's copy. */
+export const VOLUME_FILE = '.vfs.bin';
+export const VOLUME_TMP_FILE = '.vfs.bin.tmp';
+
+/**
+ * Versions a superblock carries only while a table is being made larger (see table-growth.ts).
+ *
+ * Everything behind the table moves then, and until the move is over part of it is at the old place
+ * and part at the new one. A build that does not know these values refuses the volume as an unknown
+ * version and leaves it alone, where reading it with either layout would hand out the wrong bytes.
+ */
+export const VFS_VERSION_GROWING_INODES = 0x101;
+export const VFS_VERSION_GROWING_PATHS = 0x102;
+
 // Default sizes
 export const DEFAULT_BLOCK_SIZE = 4096;
 export const DEFAULT_INODE_COUNT = 100000;
@@ -36,7 +50,14 @@ export const SUPERBLOCK = {
 // Inode entry layout (64 bytes each)
 export const INODE = {
   TYPE: 0,            // uint8 - 0=free, 1=file, 2=directory, 3=symlink, 4=hard link
-  FLAGS: 1,           // uint8[3] - reserved
+  FLAGS: 1,           // uint8 - 0, or INODE_FLAG_LEFT_OUT
+  /**
+   * Directories only, and only while a rename is being carried through its contents: the length of
+   * the path the directory had. The path itself is still in the path table, at FIRST_BLOCK (a
+   * directory owns no blocks; BLOCK_COUNT stays 0, so nothing can take the field for a block run).
+   * 0 = no rename pending. See VFSEngine.completeDirectoryMove.
+   */
+  MOVED_FROM_LENGTH: 2, // uint16
   PATH_OFFSET: 4,     // uint32 - byte offset into path table
   PATH_LENGTH: 8,     // uint16 - length of path string
   NLINK: 10,          // uint16 - hard link count
@@ -51,6 +72,7 @@ export const INODE = {
    * a field to the 64-byte record or changing anything an older volume wrote.
    */
   LINK_TARGET: 24,    // uint32 - HARDLINK only: index of the target inode
+  MOVED_FROM: 24,     // uint32 - DIRECTORY with MOVED_FROM_LENGTH only: offset of its old path
   BLOCK_COUNT: 28,    // uint32 - number of contiguous data blocks
   MTIME: 32,          // float64 - last modification time (ms since epoch)
   CTIME: 40,          // float64 - creation/change time (ms since epoch)
@@ -58,6 +80,9 @@ export const INODE = {
   UID: 56,            // uint32 - owner
   GID: 60,            // uint32 - group
 } as const;
+
+/** An entry a mount could not read and goes on without: see reconcile.ts. */
+export const INODE_FLAG_LEFT_OUT = 1;
 
 /**
  * Inode type constants.
