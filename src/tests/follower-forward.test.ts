@@ -402,6 +402,55 @@ describe('FollowerForwarder — no-SAB tracked path', () => {
     expect(statusOf(c.result!)).toBe(STATUS.EIO);
   });
 
+  it('a burst behind a healthy leader never fails, however long the whole of it takes', () => {
+    const calls = Array.from({ length: 100 }, call);
+    for (const c of calls) forwarder.forwardTracked(new ArrayBuffer(4), c.settle);
+    const ids = port.posted.map(p => p.message.id);
+    for (const id of ids) {   // 200ms each: 20s in all, past both deadlines
+      vi.advanceTimersByTime(200);
+      forwarder.handleResponse(id, makeResponse());
+    }
+    expect(calls.map(c => statusOf(c.result!))).toEqual(calls.map(() => STATUS.OK));
+    expect(needLeader).toBe(0);
+  });
+
+  it('a leader that stops in the middle of a burst: the rest fails one full deadline after its last answer', () => {
+    const calls = [call(), call(), call()];
+    for (const c of calls) forwarder.forwardTracked(new ArrayBuffer(4), c.settle);
+    vi.advanceTimersByTime(900);
+    forwarder.handleResponse(port.posted[0].message.id, makeResponse());
+    vi.advanceTimersByTime(FORWARD_DEADLINE_MS - 1);
+    expect(calls[1].calls).toBe(0);
+    vi.advanceTimersByTime(2);
+    expect(calls.slice(1).map(c => statusOf(c.result!))).toEqual([STATUS.EIO, STATUS.EIO]);
+  });
+
+  it('a request whose answer is lost still settles while later ones keep being answered', () => {
+    const lost = call();
+    forwarder.forwardTracked(new ArrayBuffer(4), lost.settle);
+    for (let i = 0; i < 25; i++) {
+      forwarder.forwardTracked(new ArrayBuffer(4), () => {});
+      vi.advanceTimersByTime(900);
+      forwarder.handleResponse(lastId(), makeResponse());
+    }
+    expect(lost.calls).toBe(1);
+    expect(statusOf(lost.result!)).toBe(STATUS.EIO);
+  });
+
+  it('the greeting goes out once per port, and its answer gives a slow first call the full deadline', () => {
+    const c = call();
+    const hello = () => new ArrayBuffer(4);
+    forwarder.greet(hello);
+    forwarder.forwardTracked(new ArrayBuffer(4), c.settle);
+    forwarder.greet(hello);
+    expect(port.posted.map(p => p.message.id)).toEqual(['hello', expect.stringMatching(/^t\d+$/)]);
+    forwarder.handleResponse('hello', makeResponse());
+    vi.advanceTimersByTime(FORWARD_DEADLINE_MS - 1);
+    expect(c.calls).toBe(0);
+    forwarder.handleResponse(lastId(), makeResponse());
+    expect(statusOf(c.result!)).toBe(STATUS.OK);
+  });
+
   it('many calls in flight settle independently', () => {
     const a = call();
     const b = call();

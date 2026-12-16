@@ -64,6 +64,8 @@ follower does not wait forever:
   that misses it rejects with `EIO`, meaning *outcome unknown*: a write may or may not have been
   applied, so it is not retried for you. A port that never answered also asks for a fresh
   connection to the current leader.
+  For the promise API the deadline measures the leader's silence, not the length of the queue: it
+  starts again whenever the leader answers a call sent earlier, so a large burst does not time out.
 - **A leader that stays silent is taken over.** When at least 3 calls have timed out and nothing
   has been heard from any leader for 15s (across reconnects), the follower takes the leader lock
   with `navigator.locks.request(name, { steal: true })` and promotes itself. While the leader is

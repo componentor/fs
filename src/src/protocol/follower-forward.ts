@@ -129,6 +129,11 @@ export class FollowerForwarder {
   private portProven = false;
   /** In-flight no-SAB requests, by wire id (see {@link forwardTracked}). */
   private tracked = new Map<string, { settle: (buf: ArrayBuffer) => void; timer: ReturnType<typeof setTimeout> }>();
+  /** The furthest tracked request this port has answered, and when: see {@link trackedDeadline}. */
+  private answeredSeq = 0;
+  private answeredAt = 0;
+  /** Whether this port has been sent its greeting (see {@link greet}). */
+  private greeted = false;
   /** Wire ids that timed out on the current port, so their late answers are dropped. */
   private abandonedTracked = new Set<string>();
   private trackedCounter = 0;
@@ -169,6 +174,9 @@ export class FollowerForwarder {
     // A new port has proved nothing yet, whatever the old one managed.
     this.portProven = false;
     this.freshLeaderAskedAt = 0;
+    this.answeredSeq = 0;
+    this.answeredAt = 0;
+    this.greeted = false;
   }
 
   /** Report every timeout and delivery to `observer` (the silent-leader watch). */
@@ -185,8 +193,9 @@ export class FollowerForwarder {
    * Forward a no-SAB promise-API request (many may be in flight at once).
    *
    * Same contract as {@link forward}: `settle` is called exactly once, with the leader's response
-   * or, after the deadline (the short one for an unproven port), with an EIO response. No retry;
-   * a late answer is dropped. The wire id is this forwarder's own (`t<n>`), so it can never
+   * or, after the deadline (the short one for an unproven port), with an EIO response. The deadline
+   * measures the leader's silence, not the length of the queue: see {@link trackedDeadline}. No
+   * retry; a late answer is dropped. The wire id is this forwarder's own (`t<n>`), so it can never
    * collide with the numeric ids of {@link forward} or with anything the caller uses.
    */
   forwardTracked(buffer: ArrayBuffer, settle: (buf: ArrayBuffer) => void): void {
@@ -194,11 +203,23 @@ export class FollowerForwarder {
       settle(encodeResponse(STATUS.EIO));
       return;
     }
-    const id = `t${++this.trackedCounter}`;
-    const deadline = this.portProven ? this.deadlineMs : UNPROVEN_DEADLINE_MS;
-    const timer = setTimeout(() => {
+    const seq = ++this.trackedCounter;
+    const id = `t${seq}`;
+    const sentAt = Date.now();
+    let overtaken = false;
+    const onDeadline = () => {
       const entry = this.tracked.get(id);
       if (!entry) return;
+      if (this.portProven && !overtaken) {
+        // A request sent after this one was answered first, so the queue no longer explains the
+        // wait. One more deadline, in case the leader is still at it, and then it is lost.
+        overtaken = this.answeredSeq > seq;
+        const left = overtaken ? this.deadlineMs : this.trackedDeadline(sentAt) - Date.now();
+        if (left > 0) {
+          entry.timer = setTimeout(onDeadline, left);
+          return;
+        }
+      }
       this.tracked.delete(id);
       this.abandonedTracked.add(id);
       if (this.abandonedTracked.size > MAX_ABANDONED_TRACKED) {
@@ -209,10 +230,37 @@ export class FollowerForwarder {
       entry.settle(encodeResponse(STATUS.EIO));
       this.observer?.noteTimeout();
       if (!this.portProven) this.requestFreshLeader();
-    }, deadline);
+    };
+    const timer = setTimeout(onDeadline, this.portProven ? this.deadlineMs : UNPROVEN_DEADLINE_MS);
     // Registered before posting: a port may answer synchronously (tests do).
     this.tracked.set(id, { settle, timer });
     this.port.postMessage({ id, tabId: this.getTabId(), buffer }, [buffer]);
+  }
+
+  /**
+   * When a request sent at `sentAt` on a proven port is given up on.
+   *
+   * The leader answers one request at a time, so in a burst most of the wait is for the requests in
+   * front. Counted from the moment of sending, a healthy leader that needed longer than the deadline
+   * for the whole burst failed its tail with EIO, and a page's first calls had one second for all of
+   * them together. So the count starts again whenever the leader answers something further ahead.
+   */
+  private trackedDeadline(sentAt: number): number {
+    return Math.max(sentAt, this.answeredAt) + this.deadlineMs;
+  }
+
+  /**
+   * Send a small read-only request ahead of the first real one on a new port, once.
+   *
+   * The short deadline for an unproven port asks "is anyone there?", and a first call that is slow in
+   * itself (a large file) cannot answer that in time. This can, and any answer moves what is in
+   * flight to the full deadline. It is not tracked: it has nobody waiting and nothing to time out.
+   */
+  greet(makeRequest: () => ArrayBuffer): void {
+    if (!this.port || this.greeted || this.portProven) return;
+    this.greeted = true;
+    const buffer = makeRequest();
+    this.port.postMessage({ id: 'hello', tabId: this.getTabId(), buffer }, [buffer]);
   }
 
   /** Fail every in-flight tracked request with EIO (reconnect, teardown). */
@@ -332,6 +380,8 @@ export class FollowerForwarder {
     this.portProven = true;
     this.observer?.noteResponse();
     if (typeof id === 'string') {
+      this.answeredAt = Date.now();
+      this.answeredSeq = Math.max(this.answeredSeq, Number(id.slice(1)) || 0);
       const entry = this.tracked.get(id);
       if (entry) {
         clearTimeout(entry.timer);

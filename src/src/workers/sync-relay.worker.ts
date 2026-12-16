@@ -1731,6 +1731,7 @@ self.onmessage = async (e: MessageEvent) => {
             // after the deadline (outcome unknown, no retry) — and with no leader port at all,
             // EIO at once rather than a request dropped on the floor.
             const id = ev.data.id;
+            forwarder.greet(() => encodeRequest(OP.EXISTS, '/'));
             forwarder.forwardTracked(ev.data.buffer, (response) => {
               port.postMessage({ id, buffer: response }, [response]);
             });
