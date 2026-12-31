@@ -150,7 +150,9 @@ function crc32(bytes, start = 0, end = bytes.byteLength) {
 }
 
 // src/vfs/file-size.ts
+var growth = { truncateUpTo: 960 * 1024 * 1024 };
 function setFileSize(handle, size) {
+  if (size <= growth.truncateUpTo) return handle.truncate(size);
   const now = handle.getSize();
   if (size < now) {
     handle.truncate(size);
@@ -358,17 +360,17 @@ function copyWithin(handle, from, to, length) {
     done += n;
   }
 }
-function growTable(handle, table, growth) {
+function growTable(handle, table, growth2) {
   const sb = new Uint8Array(SUPERBLOCK.SIZE);
   handle.read(sb, { at: 0 });
   const view = new DataView(sb.buffer);
   const { from, end } = movingPart(view, table);
-  if (handle.getSize() < end + growth) {
-    setFileSize(handle, end + growth);
+  if (handle.getSize() < end + growth2) {
+    setFileSize(handle, end + growth2);
     handle.flush();
   }
   view.setUint32(SUPERBLOCK.VERSION, table === "inodes" ? VFS_VERSION_GROWING_INODES : VFS_VERSION_GROWING_PATHS, true);
-  view.setFloat64(SUPERBLOCK.INODE_OFFSET, growth, true);
+  view.setFloat64(SUPERBLOCK.INODE_OFFSET, growth2, true);
   view.setFloat64(SUPERBLOCK.PATH_OFFSET, end - from, true);
   seal(sb, view);
   handle.write(sb, { at: 0 });
@@ -383,10 +385,10 @@ function finishTableGrowth(handle) {
   if (crc32(sb, 0, SUPERBLOCK.CRC32) !== view.getUint32(SUPERBLOCK.CRC32, true)) return false;
   const table = version === VFS_VERSION_GROWING_INODES ? "inodes" : "paths";
   const { from, end } = movingPart(view, table);
-  const growth = view.getFloat64(SUPERBLOCK.INODE_OFFSET, true);
+  const growth2 = view.getFloat64(SUPERBLOCK.INODE_OFFSET, true);
   const remaining = view.getFloat64(SUPERBLOCK.PATH_OFFSET, true);
-  if (!(growth > 0) || !(remaining >= 0 && remaining <= end - from) || handle.getSize() < end + growth) {
-    throw new Error(`Corrupt VFS: unusable record of a growing ${table} table (growth=${growth}, remaining=${remaining})`);
+  if (!(growth2 > 0) || !(remaining >= 0 && remaining <= end - from) || handle.getSize() < end + growth2) {
+    throw new Error(`Corrupt VFS: unusable record of a growing ${table} table (growth=${growth2}, remaining=${remaining})`);
   }
   carryOn(handle, sb, view, table);
   return true;
@@ -398,12 +400,12 @@ function movingPart(view, table) {
 }
 function carryOn(handle, sb, view, table) {
   const { from } = movingPart(view, table);
-  const growth = view.getFloat64(SUPERBLOCK.INODE_OFFSET, true);
+  const growth2 = view.getFloat64(SUPERBLOCK.INODE_OFFSET, true);
   let remaining = view.getFloat64(SUPERBLOCK.PATH_OFFSET, true);
   while (remaining > 0) {
-    const step = Math.min(growth, remaining);
+    const step = Math.min(growth2, remaining);
     remaining -= step;
-    copyWithin(handle, from + remaining, from + remaining + growth, step);
+    copyWithin(handle, from + remaining, from + remaining + growth2, step);
     handle.flush();
     view.setFloat64(SUPERBLOCK.PATH_OFFSET, remaining, true);
     seal(sb, view);
@@ -412,19 +414,19 @@ function carryOn(handle, sb, view, table) {
   }
   let inodeCount = view.getUint32(SUPERBLOCK.INODE_COUNT, true);
   if (table === "inodes") {
-    const zeros = new Uint8Array(Math.min(COPY_CHUNK, growth));
-    for (let done = 0; done < growth; done += zeros.length) {
-      handle.write(zeros.subarray(0, Math.min(zeros.length, growth - done)), { at: from + done });
+    const zeros = new Uint8Array(Math.min(COPY_CHUNK, growth2));
+    for (let done = 0; done < growth2; done += zeros.length) {
+      handle.write(zeros.subarray(0, Math.min(zeros.length, growth2 - done)), { at: from + done });
     }
     handle.flush();
-    inodeCount += growth / INODE_SIZE;
+    inodeCount += growth2 / INODE_SIZE;
   }
   view.setUint32(SUPERBLOCK.VERSION, VFS_VERSION, true);
   view.setUint32(SUPERBLOCK.INODE_COUNT, inodeCount, true);
   view.setFloat64(SUPERBLOCK.INODE_OFFSET, SUPERBLOCK.SIZE, true);
   view.setFloat64(SUPERBLOCK.PATH_OFFSET, SUPERBLOCK.SIZE + inodeCount * INODE_SIZE, true);
-  view.setFloat64(SUPERBLOCK.BITMAP_OFFSET, view.getFloat64(SUPERBLOCK.BITMAP_OFFSET, true) + growth, true);
-  view.setFloat64(SUPERBLOCK.DATA_OFFSET, view.getFloat64(SUPERBLOCK.DATA_OFFSET, true) + growth, true);
+  view.setFloat64(SUPERBLOCK.BITMAP_OFFSET, view.getFloat64(SUPERBLOCK.BITMAP_OFFSET, true) + growth2, true);
+  view.setFloat64(SUPERBLOCK.DATA_OFFSET, view.getFloat64(SUPERBLOCK.DATA_OFFSET, true) + growth2, true);
   seal(sb, view);
   handle.write(sb, { at: 0 });
   handle.flush();
@@ -1250,15 +1252,15 @@ var VFSEngine = class _VFSEngine {
   growPathTable(needed) {
     const moving = this.dataOffset + this.totalBlocks * this.blockSize - this.bitmapOffset;
     const wanted = worthwhileGrowth(Math.max(this.pathTableSize, needed + INITIAL_PATH_TABLE_SIZE - this.pathTableSize), moving);
-    const growth = Math.min(wanted, this.maxPathTable - this.pathTableSize);
-    if (this.pathTableSize + growth < needed) {
+    const growth2 = Math.min(wanted, this.maxPathTable - this.pathTableSize);
+    if (this.pathTableSize + growth2 < needed) {
       throw new Error(`ENOSPC: path table cannot hold ${needed} bytes (limit ${this.maxPathTable})`);
     }
     this.writeBack();
-    growTable(this.handle, "paths", growth);
-    this.pathTableSize += growth;
-    this.bitmapOffset += growth;
-    this.dataOffset += growth;
+    growTable(this.handle, "paths", growth2);
+    this.pathTableSize += growth2;
+    this.bitmapOffset += growth2;
+    this.dataOffset += growth2;
   }
   // ========== Bitmap I/O ==========
   // Write `length` zero bytes at absolute file offset `at` via a small
@@ -1458,12 +1460,12 @@ var VFSEngine = class _VFSEngine {
     const wanted = Math.ceil(worthwhileGrowth(oldCount * INODE_SIZE, moving) / INODE_SIZE);
     const newCount = Math.min(oldCount + wanted, this.maxInodes);
     if (newCount <= oldCount) throw new Error(`ENOSPC: no free inode (limit ${this.maxInodes})`);
-    const growth = (newCount - oldCount) * INODE_SIZE;
+    const growth2 = (newCount - oldCount) * INODE_SIZE;
     this.writeBack();
-    growTable(this.handle, "inodes", growth);
-    this.pathTableOffset += growth;
-    this.bitmapOffset += growth;
-    this.dataOffset += growth;
+    growTable(this.handle, "inodes", growth2);
+    this.pathTableOffset += growth2;
+    this.bitmapOffset += growth2;
+    this.dataOffset += growth2;
     this.inodeCount = newCount;
     const nameParent = new Int32Array(newCount);
     nameParent.set(this.nameParent.subarray(0, Math.min(this.nameParent.length, newCount)));

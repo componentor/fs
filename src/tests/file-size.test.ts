@@ -1,13 +1,13 @@
 /**
- * No file is made longer with `truncate`.
+ * No large file is made longer with `truncate`.
  *
  * Chromium dies, every window of it, when a `truncate` grows an OPFS file of more than about 1 GiB
- * in an Incognito window (see src/vfs/file-size.ts). The handle here refuses such a call at any
- * size, so the volume does not have to be that large for the test.
+ * in an Incognito window (see src/vfs/file-size.ts). The limit is set to nothing here and the handle
+ * refuses every such call, so the volume does not have to be that large for the test.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { VFSEngine } from '../src/vfs/engine.js';
-import { setFileSize } from '../src/vfs/file-size.js';
+import { growth, setFileSize } from '../src/vfs/file-size.js';
 import { MockSyncHandle } from './helpers/mock-handle.js';
 
 class IncognitoHandle extends MockSyncHandle {
@@ -29,7 +29,31 @@ const opened = (handle: MockSyncHandle) => {
 };
 const text = (engine: VFSEngine, path: string) => engine.read(path).data!;
 
+const usual = growth.truncateUpTo;
+beforeEach(() => { growth.truncateUpTo = 0; });
+afterEach(() => { growth.truncateUpTo = usual; });
+
 describe('setFileSize', () => {
+  it('uses truncate up to the limit, whatever the size was, and a write past it', () => {
+    growth.truncateUpTo = usual;
+    const MB = 1024 * 1024;
+    const did = (from: number, to: number) => {
+      const calls: string[] = [];
+      setFileSize({
+        getSize: () => from * MB,
+        truncate: (n: number) => { calls.push(`truncate ${n / MB}`); },
+        write: (b: Uint8Array, o: { at: number }) => { calls.push(`write ${(o.at + b.byteLength) / MB}`); return b.byteLength; },
+      } as unknown as FileSystemSyncAccessHandle, to * MB);
+      return calls.join();
+    };
+    expect(did(4, 960)).toBe('truncate 960');
+    expect(did(960, 961)).toBe('write 961');
+    expect(did(4, 2000)).toBe('write 2000');
+    expect(did(2000, 1100)).toBe('truncate 1100');
+    expect(did(2000, 500)).toBe('truncate 500');
+    expect(did(1100, 1100)).toBe('');
+  });
+
   it('grows with zeros, shrinks, and leaves a file of the right length alone', () => {
     const h = new IncognitoHandle();
     h.write(new Uint8Array(100).fill(7));

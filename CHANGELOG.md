@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.4.3
+
+**A volume of up to 960 MB grows as it did in 4.4.1.**
+
+- 4.4.2 made every volume grow by a write at its new end. In Firefox the next flush after such a growth took about 30 ms longer (2 ms before), and in WebKit a growth now and then stalled for 0.3 to 1.2 seconds. Growth to at most 960 MB is a `truncate` again; only past that, where Chromium's Incognito windows can crash, is it a write.
+
 ## 4.4.2
 
 **An Incognito window no longer takes the whole browser down when a volume passes 1 GB.**
