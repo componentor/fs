@@ -147,6 +147,17 @@ function crc32(bytes, start = 0, end = bytes.byteLength) {
   return (crc ^ 4294967295) >>> 0;
 }
 
+// src/vfs/file-size.ts
+function setFileSize(handle, size) {
+  const now = handle.getSize();
+  if (size < now) {
+    handle.truncate(size);
+  } else if (size > now) {
+    const written = handle.write(new Uint8Array(1), { at: size - 1 });
+    if (written !== 1) throw new Error(`ENOSPC: the file did not grow from ${now} to ${size} bytes`);
+  }
+}
+
 // src/vfs/reconcile.ts
 function setBits(bitmap, start, count) {
   let fresh = 0;
@@ -351,7 +362,7 @@ function growTable(handle, table, growth) {
   const view = new DataView(sb.buffer);
   const { from, end } = movingPart(view, table);
   if (handle.getSize() < end + growth) {
-    handle.truncate(end + growth);
+    setFileSize(handle, end + growth);
     handle.flush();
   }
   view.setUint32(SUPERBLOCK.VERSION, table === "inodes" ? VFS_VERSION_GROWING_INODES : VFS_VERSION_GROWING_PATHS, true);
@@ -438,6 +449,7 @@ var CODE_TO_STATUS = {
 // src/vfs/engine.ts
 var encoder = new TextEncoder();
 var PREGROW_HEADROOM_BLOCKS = 16384;
+var PREGROW_REFUSED_MS = 3e4;
 var decoder = new TextDecoder();
 var DIR_TIMES_PERSIST_MS = 1e3;
 function samePrefix(a, b, n) {
@@ -699,7 +711,7 @@ var VFSEngine = class _VFSEngine {
     this.pathTableUsed = 0;
     this.bitmapOffset = layout.bitmapOffset;
     this.dataOffset = layout.dataOffset;
-    this.handle.truncate(layout.totalSize);
+    setFileSize(this.handle, layout.totalSize);
     this.handle.write(new Uint8Array(layout.inodeTableSize), { at: this.inodeTableOffset });
     this.bitmap = new Uint8Array(layout.bitmapSize);
     this.handle.write(this.bitmap, { at: this.bitmapOffset });
@@ -950,6 +962,7 @@ var VFSEngine = class _VFSEngine {
   // Throttle for maybePreGrow's tail scan (cheap, but no need to run it
   // thousands of times per second from the dispatch loop's idle phase).
   lastPreGrowCheck = 0;
+  preGrowNotBefore = 0;
   /**
    * Idle-time data-region pre-growth — call from the dispatch loop when no
    * request is pending.
@@ -969,6 +982,7 @@ var VFSEngine = class _VFSEngine {
   maybePreGrow(force = false) {
     if (!this.bitmap) return false;
     const now = Date.now();
+    if (now < this.preGrowNotBefore) return false;
     if (!force && now - this.lastPreGrowCheck < 250) return false;
     this.lastPreGrowCheck = now;
     const trailingFree = this.totalBlocks - (this.findLastUsedBlock() + 1);
@@ -978,7 +992,12 @@ var VFSEngine = class _VFSEngine {
     const addedBlocks = Math.min(wanted, hardCap - this.totalBlocks);
     if (addedBlocks <= 0) return false;
     const newTotal = this.totalBlocks + addedBlocks;
-    this.handle.truncate(this.dataOffset + newTotal * this.blockSize);
+    try {
+      setFileSize(this.handle, this.dataOffset + newTotal * this.blockSize);
+    } catch (err) {
+      this.preGrowNotBefore = now + PREGROW_REFUSED_MS;
+      throw err;
+    }
     const newBitmapSize = Math.ceil(newTotal / 8);
     if (newBitmapSize > this.bitmap.byteLength) {
       const newBitmap = new Uint8Array(newBitmapSize);
@@ -1360,9 +1379,14 @@ var VFSEngine = class _VFSEngine {
     if (newTotal < oldTotal + count) {
       throw new Error(`ENOSPC: cannot allocate ${count} blocks (total ${oldTotal}, ceiling ${hardCap})`);
     }
+    try {
+      setFileSize(this.handle, this.dataOffset + newTotal * this.blockSize);
+    } catch (err) {
+      if (newTotal === oldTotal + count) throw err;
+      newTotal = oldTotal + count;
+      setFileSize(this.handle, this.dataOffset + newTotal * this.blockSize);
+    }
     const addedBlocks = newTotal - oldTotal;
-    const newFileSize = this.dataOffset + newTotal * this.blockSize;
-    this.handle.truncate(newFileSize);
     const newBitmapSize = Math.ceil(newTotal / 8);
     const newBitmap = new Uint8Array(newBitmapSize);
     newBitmap.set(this.bitmap);
@@ -3078,7 +3102,7 @@ async function swapTmpToVFS(rootDir, tmpFileHandle) {
     const size = srcHandle.getSize();
     dstHandle.write(new Uint8Array(SUPERBLOCK.SIZE), { at: 0 });
     dstHandle.flush();
-    dstHandle.truncate(size);
+    setFileSize(dstHandle, size);
     const CHUNK = 1024 * 1024;
     const buf = new Uint8Array(CHUNK);
     for (let off = SUPERBLOCK.SIZE; off < size; ) {

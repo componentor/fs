@@ -21,6 +21,7 @@ import {
   INODE_SIZE, SUPERBLOCK, VFS_VERSION, VFS_VERSION_GROWING_INODES, VFS_VERSION_GROWING_PATHS,
 } from './layout.js';
 import { crc32 } from './crc32.js';
+import { setFileSize } from './file-size.js';
 
 /** Largest piece held in memory at once, however large a step is. */
 const COPY_CHUNK = 4 * 1024 * 1024;
@@ -62,7 +63,7 @@ export function growTable(handle: FileSystemSyncAccessHandle, table: GrowingTabl
   const { from, end } = movingPart(view, table);
   // Room first: until the superblock changes, a longer file is the same volume.
   if (handle.getSize() < end + growth) {
-    handle.truncate(end + growth);
+    setFileSize(handle, end + growth);
     handle.flush();
   }
   view.setUint32(SUPERBLOCK.VERSION, table === 'inodes' ? VFS_VERSION_GROWING_INODES : VFS_VERSION_GROWING_PATHS, true);

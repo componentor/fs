@@ -19,6 +19,7 @@
 import { VFSEngine } from '../vfs/engine.js';
 import { finishTableGrowth } from '../vfs/table-growth.js';
 import { crc32 } from '../vfs/crc32.js';
+import { setFileSize } from '../vfs/file-size.js';
 import {
   VFS_MAGIC, VFS_VERSION, SUPERBLOCK, INODE, INODE_SIZE, INODE_TYPE,
   DEFAULT_INODE_COUNT, DEFAULT_BLOCK_SIZE, INITIAL_DATA_BLOCKS,
@@ -129,7 +130,7 @@ async function swapTmpToVFS(
     const size: number = srcHandle.getSize();
     dstHandle.write(new Uint8Array(SUPERBLOCK.SIZE), { at: 0 });
     dstHandle.flush();
-    dstHandle.truncate(size);
+    setFileSize(dstHandle, size);
     const CHUNK = 1024 * 1024; // 1MB
     const buf = new Uint8Array(CHUNK);
     for (let off = SUPERBLOCK.SIZE; off < size;) {

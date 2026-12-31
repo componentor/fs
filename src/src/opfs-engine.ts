@@ -13,6 +13,7 @@
  * - Slower directory operations (async OPFS API calls)
  */
 
+import { setFileSize } from './vfs/file-size.js';
 import { VFS_MAGIC, VOLUME_FILE, VOLUME_TMP_FILE } from './vfs/layout.js';
 
 const encoder = new TextEncoder();
@@ -540,7 +541,7 @@ export class OPFSEngine {
       const fh = await nav.dir.getFileHandle(nav.name);
       const sh = await (fh as any).createSyncAccessHandle();
       try {
-        sh.truncate(len);
+        setFileSize(sh, len);
         sh.flush();
       } finally {
         sh.close();
@@ -735,7 +736,7 @@ export class OPFSEngine {
   async ftruncate(fd: number, len: number = 0): Promise<OPFSResult> {
     const entry = this.fdTable.get(fd);
     if (!entry) return { status: EBADF, data: null };
-    entry.handle.truncate(len);
+    setFileSize(entry.handle, len);
     entry.handle.flush();
     return { status: OK, data: null };
   }

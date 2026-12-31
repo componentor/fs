@@ -38,6 +38,7 @@ import {
   calculateLayout,
 } from './layout.js';
 import { crc32 } from './crc32.js';
+import { setFileSize } from './file-size.js';
 import { clearBits, pathTableExtent, reconcile, setBits } from './reconcile.js';
 import { copyWithin, finishTableGrowth, growTable, worthwhileGrowth } from './table-growth.js';
 import { CODE_TO_STATUS } from '../errors.js';
@@ -58,6 +59,8 @@ const encoder = new TextEncoder();
 // writing more than this between quiet periods fall back to in-request
 // growth, which on WebKit costs a stall-guard abort (EIO) for that one op.
 const PREGROW_HEADROOM_BLOCKS = 16384;
+// How long idle pre-growth rests after the browser refused it the room.
+const PREGROW_REFUSED_MS = 30_000;
 const decoder = new TextDecoder();
 
 // How often (at most) pending directory mtime/ctime changes are written to disk from commitPending.
@@ -393,7 +396,7 @@ export class VFSEngine {
     this.bitmapOffset = layout.bitmapOffset;
     this.dataOffset = layout.dataOffset;
 
-    this.handle.truncate(layout.totalSize);
+    setFileSize(this.handle, layout.totalSize);
 
     // Type 0 = free. A new file is zeros already, but a format that was cut short is done over.
     this.handle.write(new Uint8Array(layout.inodeTableSize), { at: this.inodeTableOffset });
@@ -709,6 +712,7 @@ export class VFSEngine {
   // Throttle for maybePreGrow's tail scan (cheap, but no need to run it
   // thousands of times per second from the dispatch loop's idle phase).
   private lastPreGrowCheck = 0;
+  private preGrowNotBefore = 0;
 
   /**
    * Idle-time data-region pre-growth — call from the dispatch loop when no
@@ -729,6 +733,7 @@ export class VFSEngine {
   maybePreGrow(force = false): boolean {
     if (!this.bitmap) return false;
     const now = Date.now();
+    if (now < this.preGrowNotBefore) return false;
     if (!force && now - this.lastPreGrowCheck < 250) return false;
     this.lastPreGrowCheck = now;
 
@@ -743,7 +748,13 @@ export class VFSEngine {
     if (addedBlocks <= 0) return false;
 
     const newTotal = this.totalBlocks + addedBlocks;
-    this.handle.truncate(this.dataOffset + newTotal * this.blockSize);
+    try {
+      setFileSize(this.handle, this.dataOffset + newTotal * this.blockSize);
+    } catch (err) {
+      // No room for more headroom. Ask again later, not on every idle turn.
+      this.preGrowNotBefore = now + PREGROW_REFUSED_MS;
+      throw err;
+    }
 
     const newBitmapSize = Math.ceil(newTotal / 8);
     if (newBitmapSize > this.bitmap.byteLength) {
@@ -1189,11 +1200,17 @@ export class VFSEngine {
     if (newTotal < oldTotal + count) {
       throw new Error(`ENOSPC: cannot allocate ${count} blocks (total ${oldTotal}, ceiling ${hardCap})`);
     }
-    const addedBlocks = newTotal - oldTotal;
 
-    // Grow the file
-    const newFileSize = this.dataOffset + newTotal * this.blockSize;
-    this.handle.truncate(newFileSize);
+    // Doubling keeps growth rare, but near the browser's limit (a quota, or about 2 GB for a file in
+    // an Incognito window) there can be room for this request and not for twice the volume.
+    try {
+      setFileSize(this.handle, this.dataOffset + newTotal * this.blockSize);
+    } catch (err) {
+      if (newTotal === oldTotal + count) throw err;
+      newTotal = oldTotal + count;
+      setFileSize(this.handle, this.dataOffset + newTotal * this.blockSize);
+    }
+    const addedBlocks = newTotal - oldTotal;
 
     // Grow in-memory bitmap
     const newBitmapSize = Math.ceil(newTotal / 8);
@@ -2395,7 +2412,7 @@ export class VFSEngine {
       // Grow with POSIX zero-fill semantics: the extension is zeroed on disk, never staged in memory.
       //
       // The volume's size before allocating: whatever the allocation adds past this point comes back
-      // zero-filled from `handle.truncate` and does not need zeroing again. This is what keeps a
+      // zero-filled from `setFileSize` and does not need zeroing again. This is what keeps a
       // grow to a large length from costing its own size in writes.
       const knownZeroFrom = this.handle.getSize();
       if (neededBlocks > inode.blockCount) first = this.copyToLargerRun(inode, neededBlocks);

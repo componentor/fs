@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.4.2
+
+**An Incognito window no longer takes the whole browser down when a volume passes 1 GB.**
+
+- In an Incognito window Chromium keeps OPFS files in memory, and once a file takes about 1 GB, a `truncate` that makes it longer can crash the browser itself: every window and tab, not only the page (reproduced on an empty page, without this package). A volume grew with that call. It now grows by writing a byte at its new end, which reads back the same and does not crash. This covers file data, the inode and path tables, repair, and `truncate` / `ftruncate` in OPFS mode.
+- In such a window one file can still not pass about 2 GB; that limit is Chromium's. Reaching it now fails the write that did not fit, and what is stored stays whole.
+- A volume grows by doubling. Where the browser refuses twice the size, it now takes what the write needs, so the last part of a quota can be used.
+- When the browser refuses room for idle headroom, the volume asks again after 30 seconds instead of on every idle turn.
+
 ## 4.4.1
 
 **`glob`, trailing-slash, bounds, and option-validation parity with `node:fs`.**
